@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}{{ t("admin-nav-remote-imports") }} · {{ site.name }}{% endblock %}
+{% block content %}
+{% include "admin_nav.html" %}
+<h1>{{ t("admin-nav-remote-imports") }}</h1>
+{% if searches %}
+<div class="table-scroll" tabindex="0" role="region" aria-label="{{ t('admin-nav-remote-imports') }}">
+  <table class="tag-table">
+    <thead><tr><th scope="col">{{ t("search") }}</th><th scope="col">{{ t("status") }}</th><th scope="col">{{ t("remote-import-progress") }}</th><th scope="col">{{ t("remote-import-actions") }}</th></tr></thead>
+    <tbody>
+      {% for s in searches %}
+      <tr>
+        <td><strong>{{ s.site }}</strong><div>{% if s.query %}<code>{{ s.query }}</code>{% else %}{{ t("remote-import-all-posts") }}{% endif %}</div>
+          {% if s.uploader %}<div class="hint">{{ t("remote-import-uploader", name=s.uploader) }}</div>{% endif %}
+        </td>
+        <td>
+          {% if s.finished %}{{ t("remote-import-finished") }}{% elif not s.enabled %}{{ t("remote-import-paused") }}{% elif s.error %}{{ t("remote-import-retrying") }}{% elif s.interval %}{{ t("remote-import-watching", minutes=s.interval) }}{% else %}{{ t("remote-import-once") }}{% endif %}
+          {% if s.last_check %}<div class="hint">{{ t("remote-import-last-check", date=s.last_check) }}</div>{% endif %}
+          {% if s.next_check %}<div class="hint">{{ t("remote-import-next-check", date=s.next_check) }}</div>{% endif %}
+          {% if s.error %}<div class="reason">{{ s.error }}</div>{% endif %}
+        </td>
+        <td>{{ t("remote-import-counts", imported=s.imported, duplicates=s.duplicates, failed=s.failed) }}</td>
+        <td><div class="actions">
+          {% if not s.finished %}
+          {% if s.enabled %}
+          <form method="post" action="/admin/remote-imports/{{ s.id }}/pause"><button type="submit" class="secondary">{{ t("remote-import-pause") }}</button></form>
+          {% else %}
+          <form method="post" action="/admin/remote-imports/{{ s.id }}/resume"><button type="submit" class="secondary">{{ t("remote-import-resume") }}</button></form>
+          {% endif %}
+          {% endif %}
+          <form method="post" action="/admin/remote-imports/{{ s.id }}/delete"><button type="submit" class="danger" data-confirm="{{ t('remote-import-remove-confirm') }}">{{ t("remove") }}</button></form>
+        </div></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="empty">{{ t("remote-import-none") }}</p>
+{% endif %}
+
+{% if can_create %}
+<section class="card medium">
+  <h2>{{ t("remote-import-add") }}</h2>
+  <p class="hint">{{ t("remote-import-hint") }}</p>
+  {% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/admin/remote-imports">
+    <label for="remote-site">{{ t("remote-import-board") }}</label>
+    <input id="remote-site" name="site" type="url" value="{{ form.site }}" placeholder="https://danbooru.donmai.us" required>
+    <label for="remote-kind">{{ t("remote-import-api") }}</label>
+    <select id="remote-kind" name="kind">
+      <option value="">{{ t("remote-import-detect") }}</option>
+      {% for kind in kinds %}<option value="{{ kind }}"{% if kind == form.kind %} selected{% endif %}>{{ t("remote-import-kind-" ~ kind) }}</option>{% endfor %}
+    </select>
+    <label for="remote-query">{{ t("search") }} <span class="optional">{{ t("optional") }}</span></label>
+    <input id="remote-query" name="query" value="{{ form.query }}" maxlength="2000" aria-describedby="remote-query-hint">
+    <p class="hint" id="remote-query-hint">{{ t("remote-import-query-hint") }}</p>
+    <label for="remote-mode">{{ t("remote-import-mode") }}</label>
+    <select id="remote-mode" name="mode">
+      <option value="watch"{% if form.mode == "watch" %} selected{% endif %}>{{ t("remote-import-watch") }}</option>
+      <option value="once"{% if form.mode == "once" %} selected{% endif %}>{{ t("remote-import-once") }}</option>
+    </select>
+    <fieldset>
+      <legend>{{ t("remote-import-watch-options") }}</legend>
+      <label for="remote-interval">{{ t("remote-import-interval") }}</label>
+      <input id="remote-interval" name="interval_minutes" type="number" min="1" max="10080" value="{{ form.interval }}" required>
+      <label class="choice"><input type="checkbox" name="backfill"{% if form.backfill %} checked{% endif %}> {{ t("remote-import-backfill") }}</label>
+    </fieldset>
+    <details>
+      <summary>{{ t("remote-import-options") }}</summary>
+      <label for="remote-login">{{ t("remote-import-login") }}</label>
+      <input id="remote-login" name="login" value="{{ form.login }}" autocomplete="off">
+      <label for="remote-key">{{ t("remote-import-key") }}</label>
+      <input id="remote-key" name="api_key" type="password" autocomplete="off">
+      <label class="choice"><input type="checkbox" name="notes"{% if form.notes %} checked{% endif %}> {{ t("remote-import-notes") }}</label>
+      <label class="choice"><input type="checkbox" name="pools"{% if form.pools %} checked{% endif %}> {{ t("remote-import-pools") }}</label>
+    </details>
+    <button type="submit">{{ t("remote-import-submit") }}</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

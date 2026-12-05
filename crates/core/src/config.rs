@@ -24,6 +24,7 @@ pub struct Config {
     pub mail: MailConfig,
     pub media: MediaConfig,
     pub paths: PathsConfig,
+    pub remote_imports: RemoteImportsConfig,
     pub search: SearchConfig,
     pub sources: SourcesConfig,
     pub storage: StorageConfig,
@@ -410,6 +411,13 @@ impl Default for WebhooksConfig {
             max_concurrent: 1,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteImportsConfig {
+    /// Allow web-managed imports to reach boards and files on a private network.
+    pub allow_private_addresses: bool,
 }
 
 /// Reading where uploads come from (the source strategies).

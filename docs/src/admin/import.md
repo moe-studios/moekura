@@ -76,9 +76,21 @@ Pixiv ugoira are imported from their `.zip`.
 
 ## From other boorus
 
-`moekura admin import-remote` copies posts from another booru through its
-public API, with their tags, rating and source, to move a collection
-here or keep a copy of a tag:
+Open **Admin → Remote imports** to copy posts from another board. Enter
+its base URL and a search in the board's own syntax. Leave the search blank
+to match every post. Choose **Watch for new posts** and set the check interval
+to import new uploads automatically. Select **Also import existing matches**
+to backfill the search when you add it. A watch without backfill starts after
+the newest post on the board at setup, even if the search has no matches yet.
+Updates to older posts fall outside that starting point.
+
+Choose **One-time import** to copy the results and stop when caught up. The
+page shows progress and errors, and lets you pause, resume, or remove an
+import. Posts are credited to the account that started the import. Imports
+run in the [background job workers](jobs.md), which are enabled in the web
+server by default.
+
+You can also use `moekura admin import-remote` from the shell:
 
 ```sh
 moekura admin import-remote https://danbooru.donmai.us "some_artist" --uploader boss
@@ -92,8 +104,9 @@ moekura admin import-remote https://yande.re "rating:s cat" --uploader boss --li
 | Gelbooru, Safebooru, Rule34 and other Gelbooru 0.2 sites | `gelbooru` |
 | Moebooru: Konachan, yande.re | `moebooru` |
 
-The kind is guessed for the sites named; give `--kind` for others. The
-search is in the other site's syntax. Posts are imported newest first:
+The kind is guessed for the sites named. For other sites, choose the board
+API in the web form or give `--kind`. Imports process matches oldest first
+by remote post ID.
 
 - Tags keep their categories where the site has them (Danbooru and
   e621); from other sites, new tags are general. Tags that aren't valid
@@ -108,18 +121,20 @@ search is in the other site's syntax. Posts are imported newest first:
   sites. Pools are matched by name.
 
 It waits a second between requests (`--delay-ms`); please don't set it
-much lower on other people's sites. Some sites want an account for their
-API or to show some files: give `--login` and `--api-key` (Gelbooru:
-your user id and API key). Posts whose file the site hides are skipped.
+much lower on other people's sites. Some sites want an account for their API
+or to show some files. Enter the remote login and API key in the web form or
+use `--login` and `--api-key`. For Gelbooru, use your user ID as the login.
+Posts whose file the site hides are skipped.
 
 Progress is saved as it goes. Running the same site and search again
 carries on where it stopped (after `--limit`, a failure or Ctrl-C), and
-once it's finished there's nothing to do; `--restart` starts from the
-newest posts again, which also picks up posts added since. The site's
-API pages, the files and every redirect must be on the public internet;
-to import from a site on your own network, add
-`--allow-private-addresses`. An API page (posts, a post's notes or
-pools) may be up to 16 MB.
+once it's finished, `--restart` scans from the oldest posts again and picks
+up posts added since. An unfinished import saved before the switch to oldest
+first also scans from the beginning and skips files already imported. The
+site's API pages, files, and redirects must be on the public internet by
+default. To reach your own network, use `--allow-private-addresses` in the
+CLI or set `[remote_imports].allow_private_addresses` for web-managed
+imports. An API page (posts, a post's notes, or pools) may be up to 16 MB.
 
 ## Exporting
 

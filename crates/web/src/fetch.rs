@@ -38,9 +38,23 @@ pub fn check_url(url: &Url, allow_private: bool) -> Result<(), String> {
 
 /// Follows a few redirects, each to a URL [`check_url`] accepts.
 pub(crate) fn redirect_policy(allow_private: bool) -> redirect::Policy {
+    redirect_policy_with(allow_private, |_, _| true)
+}
+
+pub(crate) fn redirect_policy_with(
+    allow_private: bool,
+    follow: impl Fn(&Url, &Url) -> bool + Send + Sync + 'static,
+) -> redirect::Policy {
     redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many redirects");
+        }
+        if !attempt
+            .previous()
+            .first()
+            .is_some_and(|first| follow(first, attempt.url()))
+        {
+            return attempt.stop();
         }
         match check_url(attempt.url(), allow_private) {
             Ok(()) => attempt.follow(),
@@ -99,22 +113,7 @@ impl Fetcher {
         allow_private: bool,
         follow: impl Fn(&Url, &Url) -> bool + Send + Sync + 'static,
     ) -> Self {
-        let policy = redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("too many redirects");
-            }
-            if !attempt
-                .previous()
-                .first()
-                .is_some_and(|first| follow(first, attempt.url()))
-            {
-                return attempt.stop();
-            }
-            match check_url(attempt.url(), allow_private) {
-                Ok(()) => attempt.follow(),
-                Err(reason) => attempt.error(reason),
-            }
-        });
+        let policy = redirect_policy_with(allow_private, follow);
         let client = moekura_net::client(timeout, allow_private, policy);
         Self {
             client,

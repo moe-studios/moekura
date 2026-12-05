@@ -8,8 +8,6 @@ use clap::Args;
 use moekura_core::config::Config;
 use moekura_core::remote::{Credentials, Kind};
 use moekura_db::Db;
-use moekura_db::site_cache::SiteCache;
-use moekura_web::AppState;
 use moekura_web::remote_import::{Options, Outcome, run as import};
 
 #[derive(Args)]
@@ -44,7 +42,7 @@ pub struct ImportRemoteArgs {
     /// Also import pools (Danbooru-style sites)
     #[arg(long)]
     pools: bool,
-    /// Start from the newest posts again instead of where the last run of
+    /// Start from the oldest posts again instead of where the last run of
     /// this site and search stopped
     #[arg(long, conflicts_with = "retry_failed")]
     restart: bool,
@@ -72,17 +70,7 @@ pub async fn run(config: Config, db: &Db, args: ImportRemoteArgs) -> anyhow::Res
     let uploader = moekura_db::users::by_name(db.primary(), &args.uploader)
         .await?
         .ok_or_else(|| anyhow!("there is no user called {:?}", args.uploader))?;
-    let site = SiteCache::load(db.primary())
-        .await
-        .context("could not load site settings")?;
-    let file_key = moekura_db::secrets::get_or_create(
-        db.primary(),
-        "file_urls",
-        moekura_core::tokens::NewToken::generate().hash,
-    )
-    .await
-    .context("could not load the file URL key")?;
-    let state = AppState::new(config, db.clone(), site, file_key)?;
+    let state = crate::app_state(config, db).await?;
     let options = Options {
         kind,
         base: args.site.trim_end_matches('/').to_owned(),

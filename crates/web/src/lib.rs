@@ -64,6 +64,7 @@ pub mod rate_limit;
 mod recent_changes;
 mod related_tags;
 pub mod remote_import;
+pub mod remote_searches;
 mod replacements;
 mod reports;
 mod requests;
@@ -337,6 +338,7 @@ pub(crate) fn all_routes(state: &AppState) -> Router<AppState> {
         .merge(danbooru::routes(max_upload_bytes))
         .merge(account::routes())
         .merge(admin::routes())
+        .merge(remote_searches::routes())
         .merge(bans::routes())
         .merge(commentary::routes())
         .merge(comments::routes())

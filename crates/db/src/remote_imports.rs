@@ -15,15 +15,27 @@ pub struct State {
     pub finished: bool,
 }
 
-fn cursor_text(cursor: Cursor) -> String {
+pub(crate) fn cursor_text(cursor: Cursor) -> String {
     match cursor {
         Cursor::Start => "start".into(),
         Cursor::Before(id) => format!("b{id}"),
         Cursor::Page(n) => format!("p{n}"),
+        Cursor::After(id) => format!("a{id}"),
+        Cursor::AscendingPage(id, n) => format!("a{id}:{n}"),
     }
 }
 
-fn parse_cursor(text: &str) -> Cursor {
+pub(crate) fn parse_cursor(text: &str) -> Cursor {
+    if let Some(after) = text.strip_prefix('a') {
+        if let Some((id, page)) = after.split_once(':')
+            && let (Ok(id), Ok(page)) = (id.parse(), page.parse())
+        {
+            return Cursor::AscendingPage(id, page);
+        }
+        if let Ok(id) = after.parse() {
+            return Cursor::After(id);
+        }
+    }
     if let Some(id) = text.strip_prefix('b').and_then(|id| id.parse().ok()) {
         return Cursor::Before(id);
     }

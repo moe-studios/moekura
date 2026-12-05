@@ -51,14 +51,12 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            libvips-tools libheif-plugin-dav1d libheif-plugin-aomenc ffmpeg
+            libvips-tools libheif-plugin-dav1d libheif-plugin-aomenc ffmpeg curl unzip
       - name: Install ONNX Runtime
         # The tagger's tests run a tiny model through it.
         run: |
-          curl -fsSLo /tmp/ort.tgz https://github.com/microsoft/onnxruntime/releases/download/v1.28.2/onnxruntime-linux-x64-1.28.2.tgz
-          echo "d7209b8751b27b862b0c76332c2e20e203396edb5dab700ecf4bb485cf147415  /tmp/ort.tgz" | sha256sum -c -
-          tar xzf /tmp/ort.tgz -C /opt
-          echo "ORT_DYLIB_PATH=/opt/onnxruntime-linux-x64-1.28.2/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+          sh scripts/install-onnxruntime.sh "$(dpkg --print-architecture)" "$RUNNER_TEMP/onnxruntime"
+          echo "ORT_DYLIB_PATH=$RUNNER_TEMP/onnxruntime/libonnxruntime.so" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --features moekura/tagger
       - name: Search plans at scale

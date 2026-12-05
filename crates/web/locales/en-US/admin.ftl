@@ -11,7 +11,9 @@ admin-nav-remote-imports = Remote imports
 
 remote-import-none = No remote imports yet.
 remote-import-add = New remote import
-remote-import-hint = Posts are imported oldest first and credited to your account.
+remote-import-hint = Posts are imported oldest first.
+remote-import-uploader-field = Upload as
+remote-import-uploader-hint = Enter a local username. Leave blank to use your account.
 remote-import-board = Board URL
 remote-import-api = Board API
 remote-import-detect = Detect automatically

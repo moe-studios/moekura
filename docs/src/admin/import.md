@@ -86,9 +86,11 @@ Updates to older posts fall outside that starting point.
 
 Choose **One-time import** to copy the results and stop when caught up. The
 page shows progress and errors, and lets you pause, resume, or remove an
-import. Posts are credited to the account that started the import. Imports
-run in the [background job workers](jobs.md), which are enabled in the web
-server by default.
+import. Posts are credited to the account that started the import by
+default. With *Manage users*, enter a local username in **Upload as** to
+credit an active account ranked below yours that has permission to upload.
+Imports run in the [background job workers](jobs.md), which are enabled in
+the web server by default.
 
 You can also use `moekura admin import-remote` from the shell:
 

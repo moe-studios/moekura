@@ -13,8 +13,8 @@ use moekura_core::jobs::PollRemoteImport;
 use moekura_core::permissions::Permission;
 use moekura_core::remote::{self, Credentials, Kind};
 use moekura_db::remote_imports::State;
-use moekura_db::remote_searches::{self, NewSearch, Search};
-use moekura_db::users::{self, UserStatus};
+use moekura_db::remote_searches::{self, NewSearch};
+use moekura_db::users::{self, User, UserStatus};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -42,6 +42,7 @@ struct SearchForm {
     site: String,
     kind: String,
     query: String,
+    uploader: String,
     interval_minutes: i32,
     mode: String,
     backfill: Option<String>,
@@ -57,6 +58,7 @@ impl Default for SearchForm {
             site: String::new(),
             kind: String::new(),
             query: String::new(),
+            uploader: String::new(),
             interval_minutes: 15,
             mode: "watch".into(),
             backfill: None,
@@ -143,8 +145,10 @@ async fn render(
                 next_check => search.next_check_at.map(date), error => search.last_error,
             }).collect::<Vec<_>>(),
             kinds => Kind::ALL.map(Kind::as_str), can_create => page.current.can(Permission::Upload),
+            can_choose_uploader => page.current.can(Permission::ManageUsers),
             form => context! {
                 site => form.site, kind => form.kind, query => form.query, mode => form.mode,
+                uploader => form.uploader,
                 interval => form.interval_minutes, backfill => form.backfill.is_some(),
                 login => form.login, notes => form.notes.is_some(), pools => form.pools.is_some(),
             },
@@ -165,13 +169,47 @@ async fn create(
 ) -> Result<Response, AppError> {
     page.current.require(Permission::ManageSettings)?;
     page.current.require(Permission::Upload)?;
-    let uploader = page.current.require_session()?;
+    let actor = page.current.require_session()?;
     let state = page.state();
     let (options, interval) =
         match form.options(state.config.remote_imports.allow_private_addresses) {
             Ok(options) => options,
             Err(error) => return render(&page, &form, Some(error)).await,
         };
+    let uploader_id = match form.uploader.trim() {
+        "" => actor.id,
+        name => {
+            page.current.require(Permission::ManageUsers)?;
+            let Some(user) = users::by_name(state.db.primary(), name).await? else {
+                return render(
+                    &page,
+                    &form,
+                    Some("No local account has that username.".into()),
+                )
+                .await;
+            };
+            if actor.id != user.id
+                && !crate::ranks::outranks(&state.site.get(), &page.current, &user)
+            {
+                return render(
+                    &page,
+                    &form,
+                    Some("Choose your own account or an account ranked below you.".into()),
+                )
+                .await;
+            }
+            let id = user.id;
+            if upload_user(state, user).await?.is_none() {
+                return render(
+                    &page,
+                    &form,
+                    Some("Choose an active account with permission to upload.".into()),
+                )
+                .await;
+            }
+            id
+        }
+    };
     let after = if interval.is_some() && form.backfill.is_none() {
         // Establish the starting ID at setup, even for a search with no matches.
         match tokio::time::timeout(Duration::from_secs(10), Remote::new(&options).latest_id()).await
@@ -197,7 +235,7 @@ async fn create(
             kind: options.kind,
             query: &options.tags,
             credentials: &options.credentials,
-            uploader_id: uploader.id,
+            uploader_id,
             include_notes: options.notes,
             include_pools: options.pools,
             interval_minutes: interval,
@@ -229,18 +267,11 @@ fn saved(jar: CookieJar) -> Response {
     (flash::set(jar, Flash::Saved), Redirect::to(PATH)).into_response()
 }
 
-async fn uploader(state: &AppState, search: &Search) -> Result<Option<CurrentUser>, sqlx::Error> {
-    let db = state.db.primary();
-    let Some(id) = search.uploader_id else {
+async fn upload_user(state: &AppState, user: User) -> Result<Option<CurrentUser>, sqlx::Error> {
+    if user.status != UserStatus::Active {
         return Ok(None);
-    };
-    let Some(user) = users::by_id(db, id)
-        .await?
-        .filter(|user| user.status == UserStatus::Active)
-    else {
-        return Ok(None);
-    };
-    let ban = moekura_db::bans::for_user(db, id)
+    }
+    let ban = moekura_db::bans::for_user(state.db.primary(), user.id)
         .await?
         .into_iter()
         .find(|ban| ban.active)
@@ -266,7 +297,16 @@ pub async fn poll(state: &AppState, job: PollRemoteImport) -> Result<(), String>
     let kind = Kind::parse(&search.kind).ok_or("Unknown remote board type")?;
     let mut cursor = search.cursor();
     let mut saved = cursor;
-    let current = uploader(state, &search).await.map_err(|e| e.to_string())?;
+    let current = async {
+        if let Some(id) = search.uploader_id
+            && let Some(user) = users::by_id(db, id).await?
+        {
+            return upload_user(state, user).await;
+        }
+        Ok(None)
+    }
+    .await
+    .map_err(|e| e.to_string())?;
     let options = Options {
         kind,
         base: search.site,
@@ -394,6 +434,13 @@ mod tests {
         let state = test_state_with(&pool, config).await;
         let admin = session_for(&pool, "importer", SystemRole::Admin).await;
         let member = session_for(&pool, "reader", SystemRole::Member).await;
+        session_for(&pool, "peer", SystemRole::Admin).await;
+        session_for(&pool, "inactive", SystemRole::Member).await;
+        let inactive = users::by_name(&pool, "inactive").await.unwrap().unwrap();
+        users::set_status(&pool, inactive.id, UserStatus::Deactivated)
+            .await
+            .unwrap();
+        let reader = users::by_name(&pool, "reader").await.unwrap().unwrap();
         let app = TestApp::new(state.clone(), routes());
         let form = format!(
             "site={site}&kind=danbooru&query=cat&mode=watch&interval_minutes=15&login=remote&api_key=secret"
@@ -411,7 +458,22 @@ mod tests {
             app.post_form(PATH, Some(&member), &[], &form).await.status,
             StatusCode::FORBIDDEN
         );
-        assert_eq!(submit(form.clone()).await.location.as_deref(), Some(PATH));
+        for (name, error) in [
+            ("missing", "No local account"),
+            ("peer", "an account ranked below you"),
+            ("inactive", "an active account with permission to upload"),
+        ] {
+            let response = submit(format!("{form}&uploader={name}")).await;
+            assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(response.body.contains(error));
+        }
+        assert_eq!(
+            submit(format!("{form}&uploader=Reader"))
+                .await
+                .location
+                .as_deref(),
+            Some(PATH)
+        );
 
         let work = || async {
             let job = jobs::claim(
@@ -440,9 +502,15 @@ mod tests {
         assert!(!work().await);
         assert_eq!(local(1).await.unwrap(), None);
         assert!(local(3).await.unwrap().unwrap() < local(5).await.unwrap().unwrap());
+        let first = moekura_db::posts::by_id(&pool, local(3).await.unwrap().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.uploader_id, Some(reader.id));
         assert_eq!(local(4).await.unwrap(), None);
 
         let rows = remote_searches::list(&pool).await.unwrap();
+        assert_eq!(rows[0].uploader.as_deref(), Some("reader"));
         assert_eq!((rows[0].imported, rows[0].finished), (2, false));
         assert!(rows[0].next_check_at.unwrap() > rows[0].last_checked_at.unwrap());
         let id = rows[0].id;
@@ -474,6 +542,7 @@ mod tests {
         while work().await {}
         let rows = remote_searches::list(&pool).await.unwrap();
         assert_eq!((rows[0].imported, rows[0].duplicates), (1, 3));
+        assert_eq!(rows[0].uploader.as_deref(), Some("importer"));
 
         assert_eq!(
             submit(form.replace("mode=watch", "mode=once"))

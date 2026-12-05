@@ -55,6 +55,11 @@
     <label for="remote-query">{{ t("search") }} <span class="optional">{{ t("optional") }}</span></label>
     <input id="remote-query" name="query" value="{{ form.query }}" maxlength="2000" aria-describedby="remote-query-hint">
     <p class="hint" id="remote-query-hint">{{ t("remote-import-query-hint") }}</p>
+    {% if can_choose_uploader %}
+    <label for="remote-uploader">{{ t("remote-import-uploader-field") }} <span class="optional">{{ t("optional") }}</span></label>
+    <input id="remote-uploader" name="uploader" value="{{ form.uploader }}" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="remote-uploader-hint">
+    <p class="hint" id="remote-uploader-hint">{{ t("remote-import-uploader-hint") }}</p>
+    {% endif %}
     <label for="remote-mode">{{ t("remote-import-mode") }}</label>
     <select id="remote-mode" name="mode">
       <option value="watch"{% if form.mode == "watch" %} selected{% endif %}>{{ t("remote-import-watch") }}</option>

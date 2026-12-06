@@ -23,6 +23,9 @@ env:
 jobs:
   upgrade:
     runs-on: ubuntu-latest
+    env:
+      E2E_TAGGING_MEMBER_NAME: e2e_upgrade_tagger
+      E2E_TAGGING_MEMBER_PASSWORD: e2e tagging member password
     steps:
       - uses: actions/checkout@v7
         with:
@@ -89,6 +92,11 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: e2e/package-lock.json
+      - name: Provision the tag-script test member
+        run: |
+          # This test exercises tagging, not registration.
+          printf '%s\n' "$E2E_TAGGING_MEMBER_PASSWORD" | \
+            $COMPOSE exec -T app moekura admin create-user "$E2E_TAGGING_MEMBER_NAME" --role member
       - name: End-to-end tests on the upgraded site
         working-directory: e2e
         run: |

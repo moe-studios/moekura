@@ -41,7 +41,7 @@ http-body-util = "0.1.5"
 hyper-util = { version = "0.1.20", features = ["server-auto", "service", "tokio"] }
 # SMTP over rustls/ring, like the other TLS clients.
 jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
-lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1-rustls-tls"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "tokio1-rustls-tls"] }
 md-5 = "0.11.0"
 # Prometheus /metrics: the `metrics` facade (no-ops until a recorder is
 # installed) and its Prometheus text exporter, without its HTTP server.
@@ -74,10 +74,10 @@ fluent-bundle = "0.16.0"
 fluent-langneg = "0.14.2"
 minijinja = { version = "2.24.0", features = ["loader", "urlencode", "json"] }
 rpassword = "7.5.4"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rust-embed = { version = "8.12.0", features = ["mime-guess"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 hmac = "0.13.0"
 # TOTP (RFC 6238) is HMAC-SHA1.
 sha1 = "0.11.0"

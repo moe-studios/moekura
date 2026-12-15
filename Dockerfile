@@ -46,7 +46,7 @@ WORKDIR /build
 # ffmpeg: reading MP4 and WebM (H.264, HEVC, VP8, VP9, AV1) for probing,
 # writing a PNG poster frame, and playing Pixiv ugoira (their frames,
 # which libvips re-encodes as PNG, each for its own time) into a VP9 WebM.
-RUN curl -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+RUN curl --retry 3 --retry-all-errors -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
     && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
     && tar xJf ffmpeg.tar.xz \
     && cd "ffmpeg-${FFMPEG_VERSION}" \
@@ -95,8 +95,7 @@ RUN curl -fsSLo vips.tar.xz "https://github.com/libvips/libvips/releases/downloa
         /opt/media/bin/vipsprofile /opt/media/bin/vips-*
 
 FROM docker.io/library/debian:trixie-slim AS base
-# The libraries the media tools above link to, and OpenSSL, which checks
-# passkeys' signatures.
+# Runtime libraries for the media tools and TLS certificates.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates libssl3t64 \

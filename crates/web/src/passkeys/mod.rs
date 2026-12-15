@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use url::Url;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, CredentialID, DiscoverableAuthentication, DiscoverableKey, Passkey,
+    CreationChallengeResponse, CredentialID, DiscoverableAuthentication, Passkey,
     PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
     Uuid, Webauthn, WebauthnBuilder, WebauthnError,
 };
@@ -438,10 +438,10 @@ async fn login(
         return Ok(refuse(StatusCode::UNPROCESSABLE_ENTITY, message));
     };
     let mut passkey: Passkey = from_json(found.credential)?;
-    let checked = passkeys.webauthn.finish_discoverable_authentication(
+    let checked = passkeys.webauthn.finish_discoverable_authentication_v2(
         &answer.credential,
         pending,
-        &[DiscoverableKey::from(&passkey)],
+        &passkey,
     );
     let result = match checked {
         Ok(result) => result,

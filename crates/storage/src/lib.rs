@@ -164,6 +164,10 @@ impl fmt::Debug for Storage {
 /// Anything that builds a TLS client calls this first; repeat calls do
 /// nothing.
 pub fn install_crypto_provider() {
+    #[expect(
+        deprecated,
+        reason = "Keep the workspace on ring until we can ship a post-quantum provider without aws-lc-rs"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

@@ -213,23 +213,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         None => None,
     };
 
-    let site = SiteCache::load(db.primary())
-        .await
-        .context("could not load site settings")?;
-    // Built before the config moves into the web state.
-    let workers = config
+    let state = app_state(config, &db).await?;
+    let workers = state
+        .config
         .jobs
         .run_in_serve
-        .then(|| run_workers(&db, &config))
+        .then(|| run_workers(&state))
         .transpose()?;
-    let file_key = moekura_db::secrets::get_or_create(
-        db.primary(),
-        "file_urls",
-        moekura_core::tokens::NewToken::generate().hash,
-    )
-    .await
-    .context("could not load the file URL key")?;
-    let state = AppState::new(config, db.clone(), site.clone(), file_key)?;
     if state.is_private() && !state.storage.served_by_app() {
         tracing::warn!(
             "the site is private, but files are served from storage.public_base_url, \
@@ -238,7 +228,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     }
     let max_lag = Duration::from_secs(state.config.database.replica_max_lag_secs);
     let background = [
-        tokio::spawn(site.listen(db.primary().clone())),
+        tokio::spawn(state.site.clone().listen(db.primary().clone())),
         tokio::spawn(hourly_maintenance(state.clone())),
         tokio::spawn(db.clone().monitor_replicas(max_lag)),
         tokio::spawn(moekura_web::explore::flush_every_minute(state.clone())),
@@ -291,15 +281,32 @@ async fn worker(config: Config) -> anyhow::Result<()> {
         ),
         None => None,
     };
+    let state = app_state(config, &db).await?;
+    let run = run_workers(&state)?;
+    let settings = tokio::spawn(state.site.clone().listen(db.primary().clone()));
     tokio::spawn(cancel_on_signal(shutdown.clone()));
-    let run = run_workers(&db, &config)?;
     wait_for_workers(tokio::spawn(run(shutdown.clone())), &shutdown).await;
+    settings.abort();
     if let Some(metrics) = metrics {
         let _ = metrics.await;
     }
     db.close().await;
     tracing::info!("shut down");
     Ok(())
+}
+
+async fn app_state(config: Config, db: &Db) -> anyhow::Result<AppState> {
+    let site = SiteCache::load(db.primary())
+        .await
+        .context("could not load site settings")?;
+    let file_key = moekura_db::secrets::get_or_create(
+        db.primary(),
+        "file_urls",
+        moekura_core::tokens::NewToken::generate().hash,
+    )
+    .await
+    .context("could not load the file URL key")?;
+    Ok(AppState::new(config, db.clone(), site, file_key)?)
 }
 
 /// Fails early, with an explanation, when vips or ffmpeg is missing, rather
@@ -314,7 +321,9 @@ async fn check_media_tools(config: &Config) -> anyhow::Result<()> {
 }
 
 /// Every job type the application knows how to run.
-fn job_registry(db: &Db, config: &Config) -> anyhow::Result<Registry> {
+fn job_registry(state: &AppState) -> anyhow::Result<Registry> {
+    let db = &state.db;
+    let config = &state.config;
     let mut registry = Registry::new();
     let work_dir = config.media.work_dir_or_default();
     std::fs::create_dir_all(&work_dir)
@@ -362,19 +371,29 @@ fn job_registry(db: &Db, config: &Config) -> anyhow::Result<Registry> {
         None
     };
     MailJobs { mailer }.register(&mut registry);
+    let state = state.clone();
+    registry
+        .register(move |job: moekura_core::jobs::PollRemoteImport| {
+            let state = state.clone();
+            async move {
+                moekura_web::remote_searches::poll(&state, job)
+                    .await
+                    .map_err(moekura_jobs::JobError::retry)
+            }
+        })
+        .at_most::<moekura_core::jobs::PollRemoteImport>(1);
     Ok(registry)
 }
 
 /// Prepares a worker pool; call the result with a shutdown token to run it.
 fn run_workers(
-    db: &Db,
-    config: &Config,
+    state: &AppState,
 ) -> anyhow::Result<impl FnOnce(CancellationToken) -> BoxFuture + use<>> {
-    let registry = job_registry(db, config)?;
-    let pool = db.primary().clone();
+    let registry = job_registry(state)?;
+    let pool = state.db.primary().clone();
     let pool_config = PoolConfig::new(
-        config.jobs.workers,
-        Duration::from_secs(config.jobs.lock_timeout_secs),
+        state.config.jobs.workers,
+        Duration::from_secs(state.config.jobs.lock_timeout_secs),
     );
     Ok(move |shutdown| -> BoxFuture {
         Box::pin(moekura_jobs::run(pool, registry, pool_config, shutdown))

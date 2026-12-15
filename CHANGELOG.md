@@ -7,6 +7,47 @@ releases list what they deprecate. Before 1.0, a minor release (0.2) could
 change configuration or behaviour, and said so here. See
 [Upgrading](docs/src/upgrading.md) for how to move between versions.
 
+## [0.9.0] - 2026-12-05
+
+Scheduled imports from other boards, a moderation overview, and more
+options for warnings, bans, and appeals.
+
+### Features
+
+- **Admin → Remote imports** can run a one-time import or watch another
+  board's search for new uploads. A watch can import existing matches at
+  setup. The page shows progress and errors and lets admins pause or
+  resume imports. Web and CLI imports now process posts oldest first.
+  See [Importing and exporting](docs/src/admin/import.md#from-other-boorus).
+- The settings, moderation, and admin pages have clearer navigation. The
+  moderation overview shows how much work is waiting in each queue.
+- Moderators can issue warnings and restrict individual permissions with
+  partial bans. Users can appeal bans and receive notifications when
+  staff act on their posts. Approvers can take back their disapprovals.
+  See [Moderation](docs/src/admin/moderation.md).
+- Members can report more kinds of content, including messages they
+  received, forum posts, and wiki pages. Staff can review held writing and
+  see earlier versions of forum posts edited by staff.
+- Sites can designate an owner who outranks every role. Staff with purge
+  permission can also permanently remove an earlier file from a post's
+  replacement history.
+
+### Fixes
+
+- Web servers share rate limits through PostgreSQL when Valkey is absent.
+- Moderation checks now apply rank and conflicts of interest more
+  consistently. The spam filter handles more repeated submissions, and
+  pending posts and flags can expire on a schedule configured by staff.
+- Purge jobs recheck whether a post was restored before removing its files.
+- Dependencies include security updates for zstd, ctutils, and rustls-webpki.
+
+### Upgrading
+
+- The migration appoints the oldest active human admin as site owner.
+  `moekura admin set-owner` can change the owner after upgrade.
+- Unfinished CLI remote imports saved under the previous ordering scan
+  again from the oldest match and skip posts already imported.
+
 ## [0.8.0] - 2026-10-15
 
 Bot accounts and API keys limited to chosen permissions, terms of

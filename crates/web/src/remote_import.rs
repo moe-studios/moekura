@@ -1,5 +1,5 @@
-//! Importing posts from other boorus through their APIs, for `moekura
-//! admin import-remote`. Each file goes through the same checks and
+//! Importing posts from other boorus through their APIs, for the web admin
+//! and `moekura admin import-remote`. Each file goes through the same checks and
 //! steps as an upload; see [`moekura_core::remote`] for the sites.
 
 use std::time::Duration;
@@ -30,7 +30,7 @@ pub struct Options {
     pub limit: Option<u32>,
     pub notes: bool,
     pub pools: bool,
-    /// Start from the newest posts again, rather than where the last run
+    /// Start from the oldest posts again, rather than where the last run
     /// stopped.
     pub restart: bool,
     /// Instead of searching, try again the posts from the site that
@@ -66,20 +66,23 @@ pub enum Outcome {
 const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Talks to the other site.
-struct Remote<'a> {
+pub(crate) struct Remote<'a> {
     options: &'a Options,
     client: reqwest::Client,
     fetcher: Fetcher,
 }
 
 impl<'a> Remote<'a> {
-    fn new(options: &'a Options) -> Self {
+    pub(crate) fn new(options: &'a Options) -> Self {
         Remote {
             options,
             client: moekura_net::client(
                 Duration::from_secs(60),
                 options.allow_private,
-                crate::fetch::redirect_policy(options.allow_private),
+                crate::fetch::redirect_policy_with(options.allow_private, |first, next| {
+                    first.origin() == next.origin()
+                        || !first.query_pairs().any(|(key, _)| key == "api_key")
+                }),
             ),
             fetcher: Fetcher::new(Duration::from_secs(300), options.allow_private),
         }
@@ -90,27 +93,73 @@ impl<'a> Remote<'a> {
     /// `allow_private`).
     async fn get(&self, url: &str) -> Result<String, String> {
         tokio::time::sleep(self.options.delay).await;
-        let parsed = url::Url::parse(url).map_err(|e| format!("{url} isn't a valid URL: {e}"))?;
-        crate::fetch::check_url(&parsed, self.options.allow_private)
-            .map_err(|e| format!("won't fetch {url}: {e}"))?;
+        let parsed = url::Url::parse(url).map_err(|e| format!("Invalid API URL: {e}"))?;
+        crate::fetch::check_url(&parsed, self.options.allow_private)?;
         let response = self
             .client
             .get(parsed)
             .send()
             .await
-            .map_err(|e| format!("couldn't reach {url}: {e}"))?;
+            .map_err(|e| format!("couldn't reach the remote API: {}", e.without_url()))?;
         let status = response.status();
+        if !status.is_success() {
+            return Err(format!("The remote API answered {status}"));
+        }
         let body = crate::fetch::read_body(response, MAX_PAGE_BYTES)
             .await
-            .map_err(|e| format!("couldn't read {url}: {e}"))?;
-        let body = String::from_utf8_lossy(&body).into_owned();
-        if !status.is_success() {
-            return Err(format!(
-                "{url} answered {status}: {}",
-                body.chars().take(200).collect::<String>()
-            ));
+            .map_err(|e| format!("Couldn't read the remote API response: {e}"))?;
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    pub(crate) async fn latest_id(&self) -> Result<i64, String> {
+        let options = self.options;
+        let url = remote::latest_url(options.kind, &options.base, &options.credentials);
+        Ok(
+            remote::parse_page(options.kind, &options.base, &self.get(&url).await?)?
+                .iter()
+                .map(|post| post.id)
+                .max()
+                .unwrap_or(0),
+        )
+    }
+
+    pub(crate) async fn oldest_page(&self, cursor: Cursor) -> Result<Vec<RemotePost>, String> {
+        let options = self.options;
+        let url = remote::oldest_url(
+            options.kind,
+            &options.base,
+            &options.tags,
+            cursor,
+            &options.credentials,
+        );
+        let mut posts = remote::parse_page(options.kind, &options.base, &self.get(&url).await?)?;
+        if let Cursor::After(id) = cursor
+            && posts.iter().any(|post| post.id <= id)
+        {
+            return Err("The remote API didn't honor the requested post ID range.".into());
         }
-        Ok(body)
+        if !options.kind.pages_by_id() && posts.windows(2).any(|pair| pair[0].id > pair[1].id) {
+            return Err("The remote API didn't return posts in ascending ID order.".into());
+        }
+        posts.sort_unstable_by_key(|post| post.id);
+        posts.dedup_by_key(|post| post.id);
+        Ok(posts)
+    }
+}
+
+/// Move within a page or advance to the next one. For ID pagination the
+/// last processed ID is enough, even if the page changed in the meantime.
+pub(crate) fn advance(cursor: Cursor, id: i64, page_done: bool) -> Cursor {
+    match cursor {
+        Cursor::AscendingPage(_, page) => Cursor::AscendingPage(id, page + u32::from(page_done)),
+        _ => Cursor::After(id),
+    }
+}
+
+pub(crate) fn last_id(cursor: Cursor) -> i64 {
+    match cursor {
+        Cursor::After(id) | Cursor::AscendingPage(id, _) => id,
+        _ => 0,
     }
 }
 
@@ -140,36 +189,35 @@ pub async fn run(
     }
     let remote = Remote::new(options);
     let current = CurrentUser::for_user(uploader.clone(), None, &state.site.get());
-    let mut cursor = progress.cursor.unwrap_or(Cursor::Start);
+    let mut cursor = progress
+        .cursor
+        .filter(|cursor| cursor.oldest_first())
+        .unwrap_or_else(|| remote::start_after(options.kind, &options.tags, 0));
     let mut imported_now = 0;
     loop {
-        let url = remote::page_url(
-            options.kind,
-            &site,
-            &options.tags,
-            cursor,
-            &options.credentials,
-        );
-        let body = remote.get(&url).await?;
-        let posts = remote::parse_page(options.kind, &site, &body)?;
-        for post in &posts {
+        let posts = remote.oldest_page(cursor).await?;
+        let mut latest = last_id(cursor);
+        let mut page_done = true;
+        for (index, post) in posts
+            .iter()
+            .enumerate()
+            .filter(|(_, post)| post.id > last_id(cursor))
+        {
             let outcome = import_one(state, &remote, &current, &site, post).await;
-            if tally(db, &site, &options.tags, &outcome, &mut progress).await {
+            if tally(db, &site, &options.tags, &outcome, &mut progress).await? {
                 imported_now += 1;
             }
+            latest = post.id;
             report(&outcome);
             if options.limit.is_some_and(|limit| imported_now >= limit) {
+                page_done = index + 1 == posts.len();
                 break;
             }
         }
-        let next = remote::next_cursor(options.kind, cursor, &posts);
+        progress.finished = posts.is_empty();
         let stop = options.limit.is_some_and(|limit| imported_now >= limit);
-        match next {
-            // Stopping early: this page again next time (done posts are
-            // duplicates by then).
-            Some(_) if stop => {}
-            Some(next) => cursor = next,
-            None => progress.finished = true,
+        if !progress.finished {
+            cursor = advance(cursor, latest, page_done);
         }
         progress.cursor = Some(cursor);
         remote_imports::save(db, &site, &options.tags, &progress)
@@ -191,9 +239,10 @@ async fn retry_failed(
     mut report: impl FnMut(&Outcome),
 ) -> Result<State, String> {
     let db = state.db.primary();
-    let failures = remote_imports::failures(db, Some(site))
+    let mut failures = remote_imports::failures(db, Some(site))
         .await
         .map_err(|e| e.to_string())?;
+    failures.reverse();
     let remote = Remote::new(options);
     let current = CurrentUser::for_user(uploader.clone(), None, &state.site.get());
     let mut progress = State {
@@ -228,7 +277,7 @@ async fn retry_failed(
             },
             Err(reason) => Outcome::Failed { remote: id, reason },
         };
-        if tally(db, site, &failure.query, &outcome, &mut progress).await {
+        if tally(db, site, &failure.query, &outcome, &mut progress).await? {
             imported_now += 1;
         }
         report(&outcome);
@@ -238,33 +287,33 @@ async fn retry_failed(
 
 /// Counts `outcome` in `progress`, remembering a failure; true if the
 /// post was imported.
-async fn tally(
+pub(crate) async fn tally(
     db: &sqlx::PgPool,
     site: &str,
     query: &str,
     outcome: &Outcome,
     progress: &mut State,
-) -> bool {
+) -> Result<bool, String> {
     let (remote, reason) = match outcome {
         Outcome::Imported { .. } => {
             progress.imported += 1;
-            return true;
+            return Ok(true);
         }
         Outcome::Duplicate { .. } => {
             progress.duplicates += 1;
-            return false;
+            return Ok(false);
         }
         Outcome::NoFile { remote } => (*remote, "the site doesn't show its file"),
         Outcome::Failed { remote, reason } => (*remote, reason.as_str()),
     };
     progress.failed += 1;
-    if let Err(error) = remote_imports::record_failure(db, site, query, remote, reason).await {
-        tracing::warn!(%error, remote, "could not record a failed post");
-    }
-    false
+    remote_imports::record_failure(db, site, query, remote, reason)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(false)
 }
 
-async fn import_one(
+pub(crate) async fn import_one(
     state: &AppState,
     remote: &Remote<'_>,
     current: &CurrentUser,
@@ -501,8 +550,8 @@ mod tests {
     use super::*;
     use crate::test_support::{fixture, session_for, test_state};
 
-    /// A tiny Danbooru: posts 3 (parent 2), 2 and 1, newest first, two to
-    /// a page; post 3 has a note, posts 2 and 3 are a pool.
+    /// A tiny Danbooru with two posts to a page. Post 3 has a note, and
+    /// posts 2 and 3 are a family and a pool.
     async fn fake_danbooru() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -525,15 +574,15 @@ mod tests {
                 get(move |Query(q): Query<std::collections::HashMap<String, String>>| {
                     let post = post.clone();
                     async move {
-                        let before: i64 = q
-                            .get("page")
-                            .and_then(|p| p.strip_prefix('b'))
-                            .and_then(|p| p.parse().ok())
-                            .unwrap_or(i64::MAX);
-                        let all = [post(3, Some(2)), post(2, None), post(1, None)];
+                        let after: i64 = q.get("page").and_then(|p| p.strip_prefix('a'))
+                            .and_then(|p| p.parse().ok()).unwrap_or(0);
+                        let mut all = [post(1, None), post(2, None), post(3, Some(2))];
+                        if q.get("tags").is_none_or(|tags| !tags.contains("order:id_asc")) {
+                            all.reverse();
+                        }
                         let page: Vec<Value> = all
                             .into_iter()
-                            .filter(|p| p["id"].as_i64().unwrap() < before)
+                            .filter(|p| p["id"].as_i64().unwrap() > after)
                             .take(2)
                             .collect();
                         axum::Json(page)
@@ -590,7 +639,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((first.imported, first.finished), (1, false));
-        assert!(matches!(seen[0], Outcome::Imported { remote: 3, .. }));
+        assert!(matches!(seen[0], Outcome::Imported { remote: 1, .. }));
 
         let options = Options {
             limit: None,
@@ -601,8 +650,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             (done.imported, done.duplicates, done.finished),
-            (3, 1, true)
+            (3, 0, true)
         );
+        assert!(matches!(
+            seen[1..],
+            [
+                Outcome::Imported { remote: 2, .. },
+                Outcome::Imported { remote: 3, .. }
+            ]
+        ));
 
         let site = format!("http://{addr}");
         let local = |remote: i64| {
@@ -620,7 +676,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(post.parent_id, Some(two), "linked once the parent arrived");
+        assert!(local(1).await < two && two < three);
+        assert_eq!(post.parent_id, Some(two));
         assert_eq!(post.source, format!("http://{addr}/posts/3"));
         let artist = moekura_db::tags::by_name(&pool, "someone")
             .await

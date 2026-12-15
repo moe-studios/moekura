@@ -194,6 +194,18 @@ impl Job for ExpireStagedUploads {
     const MAX_ATTEMPTS: i32 = 3;
 }
 
+/// Check a saved search on another board or continue its current import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollRemoteImport {
+    pub id: i64,
+    pub generation: i64,
+}
+
+impl Job for PollRemoteImport {
+    const KIND: &'static str = "remote_imports.poll";
+    const MAX_ATTEMPTS: i32 = 5;
+}
+
 /// Send webhook delivery `delivery_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliverWebhook {

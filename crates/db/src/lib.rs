@@ -38,6 +38,7 @@ pub mod posts;
 pub mod promotion;
 pub mod rate_limits;
 pub mod remote_imports;
+pub mod remote_searches;
 pub mod replacements;
 pub mod reports;
 pub mod requests;

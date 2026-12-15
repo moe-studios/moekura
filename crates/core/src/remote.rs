@@ -74,6 +74,16 @@ pub enum Cursor {
     Before(i64),
     /// This page number (1-based).
     Page(u32),
+    /// The next matches after this ID, oldest first.
+    After(i64),
+    /// An ascending numbered page, ignoring IDs already processed.
+    AscendingPage(i64, u32),
+}
+
+impl Cursor {
+    pub fn oldest_first(self) -> bool {
+        matches!(self, Self::After(_) | Self::AscendingPage(..))
+    }
 }
 
 /// Login details some sites want (Gelbooru's `api_key` and `user_id`,
@@ -111,30 +121,44 @@ pub fn page_url(
     cursor: Cursor,
     credentials: &Credentials,
 ) -> String {
+    list_url(kind, base, tags, cursor, credentials, PAGE_SIZE)
+}
+
+fn list_url(
+    kind: Kind,
+    base: &str,
+    tags: &str,
+    cursor: Cursor,
+    credentials: &Credentials,
+    limit: u32,
+) -> String {
     let base = api_base(base);
     let tags = encode(tags);
     let mut url = match (kind, cursor) {
         (Kind::Danbooru | Kind::E621, Cursor::Before(id)) => {
-            format!("{base}/posts.json?tags={tags}&limit={PAGE_SIZE}&page=b{id}")
+            format!("{base}/posts.json?tags={tags}&limit={limit}&page=b{id}")
+        }
+        (Kind::Danbooru | Kind::E621, Cursor::After(id)) => {
+            format!("{base}/posts.json?tags={tags}&limit={limit}&page=a{id}")
         }
         (Kind::Danbooru | Kind::E621, _) => {
-            format!("{base}/posts.json?tags={tags}&limit={PAGE_SIZE}")
+            format!("{base}/posts.json?tags={tags}&limit={limit}")
         }
         (Kind::Gelbooru, cursor) => {
             let pid = match cursor {
-                Cursor::Page(n) => n.saturating_sub(1),
+                Cursor::Page(n) | Cursor::AscendingPage(_, n) => n.saturating_sub(1),
                 _ => 0,
             };
             format!(
-                "{base}/index.php?page=dapi&s=post&q=index&json=1&tags={tags}&limit={PAGE_SIZE}&pid={pid}"
+                "{base}/index.php?page=dapi&s=post&q=index&json=1&tags={tags}&limit={limit}&pid={pid}"
             )
         }
         (Kind::Moebooru, cursor) => {
             let page = match cursor {
-                Cursor::Page(n) => n,
+                Cursor::Page(n) | Cursor::AscendingPage(_, n) => n,
                 _ => 1,
             };
-            format!("{base}/post.json?tags={tags}&limit={PAGE_SIZE}&page={page}")
+            format!("{base}/post.json?tags={tags}&limit={limit}&page={page}")
         }
     };
     if !credentials.login.is_empty() && !credentials.api_key.is_empty() {
@@ -148,18 +172,90 @@ pub fn page_url(
     url
 }
 
-/// The page after one that ended with `posts`, or `None` at the end.
-pub fn next_cursor(kind: Kind, current: Cursor, posts: &[RemotePost]) -> Option<Cursor> {
-    if posts.is_empty() {
-        return None;
+/// Where to start a search. Some sites only accept one `id:` term, so
+/// searches that already contain one use numbered pages.
+pub fn start_after(kind: Kind, tags: &str, id: i64) -> Cursor {
+    if !kind.pages_by_id() && search_terms(tags).any(|tag| metatag(tag).eq_ignore_ascii_case("id"))
+    {
+        Cursor::AscendingPage(id, 1)
+    } else {
+        Cursor::After(id)
     }
-    if kind.pages_by_id() {
-        return posts.iter().map(|p| p.id).min().map(Cursor::Before);
-    }
-    Some(match current {
-        Cursor::Page(n) => Cursor::Page(n + 1),
-        _ => Cursor::Page(2),
+}
+
+fn metatag(tag: &str) -> &str {
+    tag.split_once(':').map_or("", |(name, _)| name)
+}
+
+fn search_terms(tags: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut starts_value = true;
+    let mut escaped = false;
+    tags.split(move |ch: char| {
+        if let Some(delimiter) = quote {
+            if !escaped && ch == delimiter {
+                quote = None;
+            }
+            escaped = !escaped && ch == '\\';
+            return false;
+        }
+        if starts_value && matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        }
+        starts_value = ch == ':' || ch.is_whitespace();
+        ch.is_whitespace()
     })
+    .filter(|term| !term.is_empty())
+}
+
+/// The next page in upload order. Use keyset pagination wherever possible
+/// so the search can resume even if preceding posts have disappeared.
+pub fn oldest_url(
+    kind: Kind,
+    base: &str,
+    tags: &str,
+    cursor: Cursor,
+    credentials: &Credentials,
+) -> String {
+    let terms =
+        search_terms(tags).filter_map(|tag| match metatag(tag).to_ascii_lowercase().as_str() {
+            "order" | "sort" | "random" => None,
+            "ordfav" | "ordfavgroup" | "ordpool" => Some(tag[3..].to_owned()),
+            _ => Some(tag.to_owned()),
+        });
+    let mut tags = terms.collect::<Vec<_>>();
+    let order = match kind {
+        Kind::Danbooru => Some("order:id_asc"),
+        Kind::E621 => None, // `page=a…` selects ascending IDs itself.
+        Kind::Gelbooru => Some("sort:id:asc"),
+        Kind::Moebooru => Some("order:id"),
+    };
+    tags.extend(order.map(str::to_owned));
+    if !kind.pages_by_id()
+        && let Cursor::After(id) = cursor
+        && id > 0
+    {
+        tags.push(format!("id:>{id}"));
+    }
+    // Moekura requires a positive cursor. A numbered first page with an
+    // explicit order works there. Danbooru's ordvote sets its own order,
+    // so it needs an ID cursor even for the first page.
+    let cursor = if kind == Kind::Danbooru
+        && cursor == Cursor::After(0)
+        && !tags
+            .iter()
+            .any(|tag| metatag(tag).eq_ignore_ascii_case("ordvote"))
+    {
+        Cursor::Start
+    } else {
+        cursor
+    };
+    list_url(kind, base, &tags.join(" "), cursor, credentials, PAGE_SIZE)
+}
+
+/// The highest visible ID on the board, for a search without a backfill.
+pub fn latest_url(kind: Kind, base: &str, credentials: &Credentials) -> String {
+    list_url(kind, base, "", Cursor::Start, credentials, 1)
 }
 
 /// Which post a single-post lookup asks for.
@@ -276,26 +372,26 @@ pub fn parse_page(kind: Kind, base: &str, body: &str) -> Result<Vec<RemotePost>,
     let items: Vec<Value> = match kind {
         Kind::E621 => json["posts"].as_array().cloned(),
         // An empty Gelbooru result has no "post" at all.
-        Kind::Gelbooru => Some(
-            json.get("post")
-                .or_else(|| json.as_array().map(|_| &json))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        ),
+        Kind::Gelbooru => match json.get("post") {
+            Some(posts) => posts.as_array().cloned(),
+            None if json.as_object().is_some_and(|object| {
+                object.is_empty() || object.keys().all(|key| key == "@attributes")
+            }) =>
+            {
+                Some(Vec::new())
+            }
+            None => json.as_array().cloned(),
+        },
         Kind::Danbooru | Kind::Moebooru => json.as_array().cloned(),
     }
-    .ok_or_else(|| {
-        format!(
-            "unexpected answer: {}",
-            body.chars().take(200).collect::<String>()
-        )
-    })?;
+    .ok_or("Unexpected post list from the remote API.")?;
     let mut posts = Vec::with_capacity(items.len());
     for item in items {
-        let Some(id) = item["id"].as_i64() else {
-            continue;
-        };
+        let id = item["id"]
+            .as_i64()
+            .or_else(|| item["id"].as_str()?.parse().ok())
+            .filter(|id| *id > 0)
+            .ok_or("A post from the remote API had no valid ID.")?;
         let page_url = match kind {
             Kind::Danbooru | Kind::E621 => format!("{base}/posts/{id}"),
             Kind::Gelbooru => format!("{base}/index.php?page=post&s=view&id={id}"),
@@ -519,6 +615,60 @@ mod tests {
     }
 
     #[test]
+    fn requests_oldest_first_without_changing_search_filters() {
+        let base = "https://board.example";
+        let creds = Credentials::default();
+        let params = |kind, query, cursor| {
+            url::Url::parse(&oldest_url(kind, base, query, cursor, &creds))
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let danbooru = params(
+            Kind::Danbooru,
+            r#"source:"a sort:example" ordpool:20 order:score"#,
+            Cursor::After(0),
+        );
+        assert_eq!(
+            danbooru["tags"],
+            r#"source:"a sort:example" pool:20 order:id_asc"#
+        );
+        assert!(!danbooru.contains_key("page"));
+        let votes = params(
+            Kind::Danbooru,
+            "source:'a sort:example' ordvote:alice",
+            Cursor::After(0),
+        );
+        assert_eq!(
+            votes["tags"],
+            "source:'a sort:example' ordvote:alice order:id_asc"
+        );
+        assert_eq!(votes["page"], "a0");
+        assert_eq!(
+            params(Kind::Danbooru, "cat", Cursor::After(42))["page"],
+            "a42"
+        );
+        assert_eq!(params(Kind::E621, "cat", Cursor::After(0))["page"], "a0");
+        assert_eq!(
+            params(Kind::Gelbooru, "cat", Cursor::After(42))["tags"],
+            "cat sort:id:asc id:>42"
+        );
+        assert_eq!(
+            params(Kind::Moebooru, "cat", Cursor::After(42))["tags"],
+            "cat order:id id:>42"
+        );
+        let tags = "cat id:2..42";
+        assert_eq!(
+            start_after(Kind::Moebooru, tags, 0),
+            Cursor::AscendingPage(0, 1)
+        );
+        let moebooru = params(Kind::Moebooru, tags, Cursor::AscendingPage(21, 2));
+        assert_eq!(moebooru["tags"], "cat id:2..42 order:id");
+        assert_eq!(moebooru["page"], "2");
+    }
+
+    #[test]
     fn danbooru_posts() {
         let body = r#"[{"id": 12, "file_url": "https://cdn.example/a.png", "md5": "abc",
             "rating": "s", "tag_string_general": "cat solo", "tag_string_artist": "someone",
@@ -547,11 +697,6 @@ mod tests {
         );
         assert_eq!(posts[1].file_url, None);
         assert_eq!(posts[1].source, "https://art.example/1");
-        assert_eq!(
-            next_cursor(Kind::Danbooru, Cursor::Start, &posts),
-            Some(Cursor::Before(11))
-        );
-        assert_eq!(next_cursor(Kind::Danbooru, Cursor::Start, &[]), None);
     }
 
     #[test]
@@ -583,10 +728,6 @@ mod tests {
             )
             .unwrap()
             .is_empty()
-        );
-        assert_eq!(
-            next_cursor(Kind::Gelbooru, Cursor::Page(2), &posts),
-            Some(Cursor::Page(3))
         );
 
         let moebooru =

@@ -46,7 +46,7 @@ WORKDIR /build
 # ffmpeg: reading MP4 and WebM (H.264, HEVC, VP8, VP9, AV1) for probing,
 # writing a PNG poster frame, and playing Pixiv ugoira (their frames,
 # which libvips re-encodes as PNG, each for its own time) into a VP9 WebM.
-RUN curl -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+RUN curl --retry 3 --retry-all-errors -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
     && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
     && tar xJf ffmpeg.tar.xz \
     && cd "ffmpeg-${FFMPEG_VERSION}" \
@@ -95,8 +95,7 @@ RUN curl -fsSLo vips.tar.xz "https://github.com/libvips/libvips/releases/downloa
         /opt/media/bin/vipsprofile /opt/media/bin/vips-*
 
 FROM docker.io/library/debian:trixie-slim AS base
-# The libraries the media tools above link to, and OpenSSL, which checks
-# passkeys' signatures.
+# Runtime libraries for the media tools and TLS certificates.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates libssl3t64 \
@@ -127,21 +126,10 @@ CMD ["serve"]
 # ONNX Runtime for the tagger, Microsoft's CPU build for each architecture.
 FROM docker.io/library/debian:trixie-slim AS onnxruntime
 ARG TARGETARCH
-ARG ORT_VERSION=1.28.2
-ARG ORT_SHA256_AMD64=d7209b8751b27b862b0c76332c2e20e203396edb5dab700ecf4bb485cf147415
-ARG ORT_SHA256_ARM64=f020b3d31106cc7db03889b4a5c21e7c38ce4a09ad26119c11d1ad6d3fa0ec04
+COPY scripts/install-onnxruntime.sh /tmp/install-onnxruntime.sh
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && case "${TARGETARCH}" in \
-        amd64) arch=x64; sum="${ORT_SHA256_AMD64}" ;; \
-        arm64) arch=aarch64; sum="${ORT_SHA256_ARM64}" ;; \
-        *) echo "no ONNX Runtime build for ${TARGETARCH}"; exit 1 ;; \
-    esac \
-    && curl -fsSLo ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${arch}-${ORT_VERSION}.tgz" \
-    && echo "${sum}  ort.tgz" | sha256sum -c - \
-    && tar xzf ort.tgz \
-    && mkdir /opt/onnxruntime \
-    && cp -d onnxruntime-linux-*/lib/libonnxruntime.so* /opt/onnxruntime/
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && sh /tmp/install-onnxruntime.sh "$TARGETARCH" /opt/onnxruntime
 
 # The tagger image (`--target tagger`, published as <version>-tagger):
 # the app plus ONNX Runtime, running `moekura tagger`.

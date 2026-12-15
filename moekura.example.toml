@@ -298,6 +298,10 @@ service_name = "moekura"
 # use one.
 fxembed_api_url = "https://api.fxtwitter.com"
 
+[remote_imports]
+# Let web-managed imports reach boards and files on a private network.
+allow_private_addresses = false
+
 [webhooks]
 # Let webhooks go to private, loopback and link-local addresses, e.g. a
 # bot on the same machine. Off, so a webhook can't reach this server's own

@@ -426,6 +426,12 @@ They're sent only to that site, over https, when reading where an upload
 comes from, and not along redirects to other sites; the files themselves
 are downloaded without them.
 
+## `[remote_imports]`
+
+| Setting | Default | Effect |
+|---|---|---|
+| `allow_private_addresses` | `false` | let [web-managed remote imports](admin/import.md#from-other-boorus) reach boards and files on private networks |
+
 ## `[webhooks]`
 
 | Key | Default | Meaning |

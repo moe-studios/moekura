@@ -208,6 +208,15 @@ fn search_terms(tags: &str) -> impl Iterator<Item = &str> {
     .filter(|term| !term.is_empty())
 }
 
+/// A second ID constraint could replace the user's filter. Ordered votes
+/// also override the ascending sort, so keep their normal ID cursor.
+pub fn can_window(tags: &str) -> bool {
+    !search_terms(tags).any(|term| {
+        let key = metatag(term.trim_start_matches(['-', '~']));
+        key.eq_ignore_ascii_case("id") || key.eq_ignore_ascii_case("ordvote")
+    })
+}
+
 /// The next page in upload order. Use keyset pagination wherever possible
 /// so the search can resume even if preceding posts have disappeared.
 pub fn oldest_url(
@@ -612,6 +621,14 @@ mod tests {
         );
         assert_eq!(Kind::guess("www.e621.net"), Some(Kind::E621));
         assert_eq!(Kind::guess("example.com"), None);
+    }
+
+    #[test]
+    fn automatic_ranges_respect_existing_filters() {
+        assert!(can_window(r#"project_moon source:"a id:3""#));
+        for tags in ["cat ID:1..5", "-id:42", "~id:3", "ordvote:alice"] {
+            assert!(!can_window(tags));
+        }
     }
 
     #[test]

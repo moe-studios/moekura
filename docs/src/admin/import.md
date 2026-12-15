@@ -108,7 +108,11 @@ moekura admin import-remote https://yande.re "rating:s cat" --uploader boss --li
 
 The kind is guessed for the sites named. For other sites, choose the board
 API in the web form or give `--kind`. Imports process matches oldest first
-by remote post ID.
+by remote post ID. On Danbooru, Moekura scans up to 500,000 IDs at a time
+and halves the range if Danbooru reports a database timeout. Empty ranges
+are checkpointed too, so a sparse search can make progress before the first
+match appears. Leave `id:` out to use automatic ranges; an explicit ID
+filter keeps its own bounds.
 
 - Tags keep their categories where the site has them (Danbooru and
   e621); from other sites, new tags are general. Tags that aren't valid

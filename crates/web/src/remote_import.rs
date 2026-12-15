@@ -65,6 +65,14 @@ pub enum Outcome {
 /// The most a page of posts, or a post's notes or pools, may be.
 const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
+const TIMEOUT: &str = "Danbooru timed out running the search.";
+
+pub(crate) enum Scan {
+    Posts(Vec<RemotePost>),
+    /// A non-final interval with no matches. Save its inclusive end.
+    Continue(i64),
+}
+
 /// Talks to the other site.
 pub(crate) struct Remote<'a> {
     options: &'a Options,
@@ -92,6 +100,11 @@ impl<'a> Remote<'a> {
     /// every redirect must be on the public internet (unless
     /// `allow_private`).
     async fn get(&self, url: &str) -> Result<String, String> {
+        self.query(url).await?.ok_or_else(|| TIMEOUT.to_owned())
+    }
+
+    /// None means only a confirmed Danbooru query timeout, not an arbitrary 500.
+    async fn query(&self, url: &str) -> Result<Option<String>, String> {
         tokio::time::sleep(self.options.delay).await;
         let parsed = url::Url::parse(url).map_err(|e| format!("Invalid API URL: {e}"))?;
         crate::fetch::check_url(&parsed, self.options.allow_private)?;
@@ -103,12 +116,20 @@ impl<'a> Remote<'a> {
             .map_err(|e| format!("couldn't reach the remote API: {}", e.without_url()))?;
         let status = response.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                && self.options.kind == Kind::Danbooru
+                && let Ok(bytes) = crate::fetch::read_body(response, 64 * 1024).await
+                && let Ok(error) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && error["error"] == "ActiveRecord::QueryCanceled"
+            {
+                return Ok(None);
+            }
             return Err(format!("The remote API answered {status}"));
         }
         let body = crate::fetch::read_body(response, MAX_PAGE_BYTES)
             .await
             .map_err(|e| format!("Couldn't read the remote API response: {e}"))?;
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        Ok(Some(String::from_utf8_lossy(&body).into_owned()))
     }
 
     pub(crate) async fn latest_id(&self) -> Result<i64, String> {
@@ -123,8 +144,57 @@ impl<'a> Remote<'a> {
         )
     }
 
-    pub(crate) async fn oldest_page(&self, cursor: Cursor) -> Result<Vec<RemotePost>, String> {
+    /// Consume one bounded interval per job. Never advance past a failed
+    /// request or assume that a short page exhausts the interval.
+    async fn window(&self, after: i64) -> Result<Scan, String> {
         let options = self.options;
+        let newest = self.latest_id().await?;
+        if newest <= after {
+            return Ok(Scan::Posts(Vec::new()));
+        }
+        let first = after + 1;
+        let mut end = newest.min(after.saturating_add(500_000));
+        loop {
+            let tags = format!("{} id:{first}..{end}", options.tags);
+            let url = remote::oldest_url(
+                options.kind,
+                &options.base,
+                &tags,
+                Cursor::Start,
+                &options.credentials,
+            );
+            let Some(body) = self.query(&url).await? else {
+                if first == end {
+                    return Err(TIMEOUT.into());
+                }
+                end = first + (end - first) / 2;
+                continue;
+            };
+            let posts = remote::parse_page(options.kind, &options.base, &body)?;
+            if posts.iter().any(|p| !(first..=end).contains(&p.id))
+                || posts.windows(2).any(|p| p[0].id >= p[1].id)
+            {
+                return Err("Danbooru didn't return the requested ascending ID range.".into());
+            }
+            if posts.is_empty() && end < newest {
+                return Ok(Scan::Continue(end));
+            }
+            return Ok(Scan::Posts(posts));
+        }
+    }
+
+    pub(crate) async fn oldest_page(&self, cursor: Cursor) -> Result<Scan, String> {
+        let options = self.options;
+        if let Cursor::After(after) = cursor
+            && options.kind == Kind::Danbooru
+            && remote::can_window(&options.tags)
+            && url::Url::parse(&options.base)
+                .ok()
+                .and_then(|base| base.host_str().and_then(Kind::guess))
+                == Some(Kind::Danbooru)
+        {
+            return self.window(after).await;
+        }
         let url = remote::oldest_url(
             options.kind,
             &options.base,
@@ -143,7 +213,7 @@ impl<'a> Remote<'a> {
         }
         posts.sort_unstable_by_key(|post| post.id);
         posts.dedup_by_key(|post| post.id);
-        Ok(posts)
+        Ok(Scan::Posts(posts))
     }
 }
 
@@ -195,7 +265,17 @@ pub async fn run(
         .unwrap_or_else(|| remote::start_after(options.kind, &options.tags, 0));
     let mut imported_now = 0;
     loop {
-        let posts = remote.oldest_page(cursor).await?;
+        let posts = match remote.oldest_page(cursor).await? {
+            Scan::Continue(end) => {
+                cursor = Cursor::After(end);
+                progress.cursor = Some(cursor);
+                remote_imports::save(db, &site, &options.tags, &progress)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
+            Scan::Posts(posts) => posts,
+        };
         let mut latest = last_id(cursor);
         let mut page_done = true;
         for (index, post) in posts
@@ -549,6 +629,77 @@ mod tests {
 
     use super::*;
     use crate::test_support::{fixture, session_for, test_state};
+
+    fn project_options() -> Options {
+        Options {
+            kind: Kind::Danbooru,
+            base: "https://danbooru.donmai.us".into(),
+            tags: "project_moon".into(),
+            credentials: Credentials::default(),
+            delay: Duration::from_secs(1),
+            limit: None,
+            notes: false,
+            pools: false,
+            restart: false,
+            retry_failed: false,
+            allow_private: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn shrinks_timed_out_windows_and_checkpoints_only_scanned_ids() {
+        use axum::http::StatusCode;
+        use std::collections::HashMap;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut options = project_options();
+        options.base = format!("http://{}", listener.local_addr().unwrap());
+        options.allow_private = true;
+        options.delay = Duration::ZERO;
+        let app = Router::new().route(
+            "/posts.json",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert!(!q.contains_key("page"));
+                let body = match q["tags"].as_str() {
+                    "" => json!([{"id": 600000}]),
+                    "project_moon id:1..500000 order:id_asc" => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"error":"ActiveRecord::QueryCanceled"})),
+                        );
+                    }
+                    "project_moon id:1..250000 order:id_asc" => json!([]),
+                    "project_moon id:250001..600000 order:id_asc" => {
+                        json!([{"id":250001}, {"id":400000}])
+                    }
+                    "project_moon id:400001..600000 order:id_asc" => json!([]),
+                    "project_moon id:400002..600000 order:id_asc" => json!([{"id":600001}]),
+                    _ => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"error":"unrelated"})),
+                        );
+                    }
+                };
+                (StatusCode::OK, axum::Json(body))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let remote = Remote::new(&options);
+        assert!(matches!(
+            remote.window(0).await.unwrap(),
+            Scan::Continue(250000)
+        ));
+        let Scan::Posts(posts) = remote.window(250000).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            posts.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [250001, 400000]
+        );
+        assert!(matches!(remote.window(400000).await.unwrap(), Scan::Posts(p) if p.is_empty()));
+        assert!(remote.window(400001).await.is_err());
+        assert!(remote.window(500000).await.is_err());
+    }
 
     /// A tiny Danbooru with two posts to a page. Post 3 has a note, and
     /// posts 2 and 3 are a family and a pool.

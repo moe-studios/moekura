@@ -7,6 +7,14 @@ releases list what they deprecate. Before 1.0, a minor release (0.2) could
 change configuration or behaviour, and said so here. See
 [Upgrading](docs/src/upgrading.md) for how to move between versions.
 
+## [0.9.1] - 2026-12-15
+
+- Fix oldest-first Danbooru imports timing out on sparse searches. Web and
+  CLI imports now scan bounded ID ranges, shrink them on query timeouts,
+  and resume across empty ranges without skipping later matches.
+- Administrators can choose the local uploader for remote searches.
+- Update dependencies, including WebAuthn and security fixes.
+
 ## [0.9.0] - 2026-12-05
 
 Scheduled imports from other boards, a moderation overview, and more

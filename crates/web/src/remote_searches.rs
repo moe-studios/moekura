@@ -22,7 +22,7 @@ use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::flash::{self, Flash};
 use crate::pages::Page;
-use crate::remote_import::{Options, Remote, advance, import_one, last_id, tally};
+use crate::remote_import::{Options, Remote, Scan, advance, import_one, last_id, tally};
 
 const PATH: &str = "/admin/remote-imports";
 const REQUEST_DELAY: Duration = Duration::from_secs(1);
@@ -333,7 +333,11 @@ pub async fn poll(state: &AppState, job: PollRemoteImport) -> Result<(), String>
     };
     let (delay, error) = match page {
         Err(error) => (Some(FAILURE_DELAY), Some(error)),
-        Ok((_, posts)) if posts.is_empty() => {
+        Ok((_, Scan::Continue(end))) => {
+            cursor = remote::Cursor::After(end);
+            (Some(Duration::ZERO), None)
+        }
+        Ok((_, Scan::Posts(posts))) if posts.is_empty() => {
             cursor = remote::start_after(kind, &options.tags, last_id(cursor));
             (
                 search
@@ -342,7 +346,7 @@ pub async fn poll(state: &AppState, job: PollRemoteImport) -> Result<(), String>
                 None,
             )
         }
-        Ok((current, posts)) => {
+        Ok((current, Scan::Posts(posts))) => {
             let remaining = &posts[posts.partition_point(|post| post.id <= last_id(cursor))..];
             for post in remaining.iter().take(POSTS_PER_JOB) {
                 let outcome = import_one(state, &remote, &current, &options.base, post).await;

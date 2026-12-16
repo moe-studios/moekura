@@ -7,6 +7,18 @@ releases list what they deprecate. Before 1.0, a minor release (0.2) could
 change configuration or behaviour, and said so here. See
 [Upgrading](docs/src/upgrading.md) for how to move between versions.
 
+## [0.10.0] - 2026-12-16
+
+- **Admin → Remote imports → Download settings** lets you set separate
+  delays for API requests and file downloads. You can download up to 16
+  files at once while keeping posts in oldest-first order. Changes to
+  existing imports take effect on the next background job.
+- `admin import-remote` accepts `--download-delay-ms` and
+  `--download-concurrency`. By default, downloads still run one at a time
+  and use the same delay as API requests (`--delay-ms`).
+- Database migration 0114 runs automatically by default. Existing web imports keep
+  their one-second delays and one download at a time.
+
 ## [0.9.1] - 2026-12-15
 
 - Fix oldest-first Danbooru imports timing out on sparse searches. Web and

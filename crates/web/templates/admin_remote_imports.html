@@ -3,6 +3,15 @@
 {% block content %}
 {% include "admin_nav.html" %}
 <h1>{{ t("admin-nav-remote-imports") }}</h1>
+{% macro downloads(settings, id) %}
+  <label for="api-delay-{{ id }}">{{ t("remote-import-api-delay") }}</label>
+  <input id="api-delay-{{ id }}" type="number" name="api_delay_ms" min="0" max="60000" value="{{ settings.api_delay_ms }}" required>
+  <label for="download-delay-{{ id }}">{{ t("remote-import-download-delay") }}</label>
+  <input id="download-delay-{{ id }}" type="number" name="download_delay_ms" min="0" max="60000" value="{{ settings.download_delay_ms }}" required>
+  <label for="download-count-{{ id }}">{{ t("remote-import-concurrency") }}</label>
+  <input id="download-count-{{ id }}" type="number" name="download_concurrency" min="1" max="16" value="{{ settings.download_concurrency }}" required>
+  <p class="hint">{{ t("remote-import-download-hint") }}</p>
+{% endmacro %}
 {% if searches %}
 <div class="table-scroll" tabindex="0" role="region" aria-label="{{ t('admin-nav-remote-imports') }}">
   <table class="tag-table">
@@ -12,6 +21,15 @@
       <tr>
         <td><strong>{{ s.site }}</strong><div>{% if s.query %}<code>{{ s.query }}</code>{% else %}{{ t("remote-import-all-posts") }}{% endif %}</div>
           {% if s.uploader %}<div class="hint">{{ t("remote-import-uploader", name=s.uploader) }}</div>{% endif %}
+          {% if not s.finished %}
+          <details>
+            <summary>{{ t("remote-import-downloads") }}</summary>
+            <form method="post" action="/admin/remote-imports/{{ s.id }}/downloads">
+              {{ downloads(s, s.id) }}
+              <button type="submit">{{ t("remote-import-save") }}</button>
+            </form>
+          </details>
+          {% endif %}
         </td>
         <td>
           {% if s.finished %}{{ t("remote-import-finished") }}{% elif not s.enabled %}{{ t("remote-import-paused") }}{% elif s.error %}{{ t("remote-import-retrying") }}{% elif s.interval %}{{ t("remote-import-watching", minutes=s.interval) }}{% else %}{{ t("remote-import-once") }}{% endif %}
@@ -71,6 +89,10 @@
       <input id="remote-interval" name="interval_minutes" type="number" min="1" max="10080" value="{{ form.interval }}" required>
       <label class="choice"><input type="checkbox" name="backfill"{% if form.backfill %} checked{% endif %}> {{ t("remote-import-backfill") }}</label>
     </fieldset>
+    <details{% if error %} open{% endif %}>
+      <summary>{{ t("remote-import-downloads") }}</summary>
+      {{ downloads(form, "new") }}
+    </details>
     <details>
       <summary>{{ t("remote-import-options") }}</summary>
       <label for="remote-login">{{ t("remote-import-login") }}</label>

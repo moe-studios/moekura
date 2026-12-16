@@ -18,6 +18,9 @@ pub struct NewSearch<'a> {
     pub uploader_id: i64,
     pub include_notes: bool,
     pub include_pools: bool,
+    pub api_delay_ms: i32,
+    pub download_delay_ms: i32,
+    pub download_concurrency: i32,
     pub interval_minutes: Option<i32>,
     pub cursor: Cursor,
 }
@@ -27,8 +30,8 @@ pub async fn create(db: &PgPool, search: &NewSearch<'_>) -> sqlx::Result<i64> {
     let id = sqlx::query_scalar(
         "INSERT INTO remote_searches
             (site, kind, query, login, api_key, uploader_id, include_notes, include_pools,
-             interval_minutes, cursor)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+             interval_minutes, cursor, api_delay_ms, download_delay_ms, download_concurrency)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id",
     )
     .bind(search.site)
     .bind(search.kind.as_str())
@@ -40,6 +43,9 @@ pub async fn create(db: &PgPool, search: &NewSearch<'_>) -> sqlx::Result<i64> {
     .bind(search.include_pools)
     .bind(search.interval_minutes)
     .bind(cursor_text(search.cursor))
+    .bind(search.api_delay_ms)
+    .bind(search.download_delay_ms)
+    .bind(search.download_concurrency)
     .fetch_one(&mut *tx)
     .await?;
     jobs::enqueue(&mut tx, &PollRemoteImport { id, generation: 0 }).await?;
@@ -53,6 +59,9 @@ pub struct Summary {
     pub site: String,
     pub query: String,
     pub uploader: Option<String>,
+    pub api_delay_ms: i32,
+    pub download_delay_ms: i32,
+    pub download_concurrency: i32,
     pub interval_minutes: Option<i32>,
     pub enabled: bool,
     pub finished: bool,
@@ -68,7 +77,7 @@ pub async fn list(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<Summary>> {
     sqlx::query_as(
         "SELECT r.id, r.site, r.query, u.name AS uploader, r.interval_minutes, r.enabled,
                 r.finished, r.imported, r.duplicates, r.failed, r.last_checked_at,
-                r.next_check_at, r.last_error
+                r.next_check_at, r.last_error, r.api_delay_ms, r.download_delay_ms, r.download_concurrency
          FROM remote_searches r LEFT JOIN users u ON u.id = r.uploader_id
          ORDER BY r.id DESC",
     )
@@ -86,6 +95,9 @@ pub struct Search {
     pub uploader_id: Option<i64>,
     pub include_notes: bool,
     pub include_pools: bool,
+    pub api_delay_ms: i32,
+    pub download_delay_ms: i32,
+    pub download_concurrency: i32,
     pub interval_minutes: Option<i32>,
     cursor: String,
 }
@@ -102,7 +114,7 @@ pub async fn for_job(
 ) -> sqlx::Result<Option<Search>> {
     sqlx::query_as(
         "SELECT site, kind, query, login, api_key, uploader_id, include_notes, include_pools,
-                interval_minutes, cursor
+                interval_minutes, cursor, api_delay_ms, download_delay_ms, download_concurrency
          FROM remote_searches WHERE id = $1 AND generation = $2 AND enabled AND NOT finished",
     )
     .bind(job.id)
@@ -198,5 +210,26 @@ pub async fn delete(db: impl PgExecutor<'_>, id: i64) -> sqlx::Result<()> {
         .bind(id)
         .execute(db)
         .await?;
+    Ok(())
+}
+
+/// Applies to the next batch without invalidating the current checkpoint.
+pub async fn set_downloads(
+    db: &PgPool,
+    id: i64,
+    api_delay_ms: i32,
+    download_delay_ms: i32,
+    download_concurrency: i32,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE remote_searches SET api_delay_ms = $2, download_delay_ms = $3,
+        download_concurrency = $4 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(api_delay_ms)
+    .bind(download_delay_ms)
+    .bind(download_concurrency)
+    .execute(db)
+    .await?;
     Ok(())
 }

@@ -22,10 +22,11 @@ use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::flash::{self, Flash};
 use crate::pages::Page;
-use crate::remote_import::{Options, Remote, Scan, advance, import_one, last_id, tally};
+use crate::remote_import::{
+    Options, Remote, Scan, advance, download_batch, import_one, last_id, tally,
+};
 
 const PATH: &str = "/admin/remote-imports";
-const REQUEST_DELAY: Duration = Duration::from_secs(1);
 const FAILURE_DELAY: Duration = Duration::from_secs(300);
 // Give other imports a turn and leave a checkpoint during long backfills.
 const POSTS_PER_JOB: usize = 20;
@@ -33,6 +34,7 @@ const POSTS_PER_JOB: usize = 20;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(PATH, get(index).post(create))
+        .route("/admin/remote-imports/{id}/downloads", post(downloads))
         .route("/admin/remote-imports/{id}/{action}", post(action))
 }
 
@@ -43,6 +45,9 @@ struct SearchForm {
     kind: String,
     query: String,
     uploader: String,
+    api_delay_ms: i32,
+    download_delay_ms: i32,
+    download_concurrency: i32,
     interval_minutes: i32,
     mode: String,
     backfill: Option<String>,
@@ -59,6 +64,9 @@ impl Default for SearchForm {
             kind: String::new(),
             query: String::new(),
             uploader: String::new(),
+            api_delay_ms: 1000,
+            download_delay_ms: 1000,
+            download_concurrency: 1,
             interval_minutes: 15,
             mode: "watch".into(),
             backfill: None,
@@ -71,7 +79,18 @@ impl Default for SearchForm {
 }
 
 impl SearchForm {
+    fn valid_downloads(&self) -> bool {
+        (0..=60000).contains(&self.api_delay_ms)
+            && (0..=60000).contains(&self.download_delay_ms)
+            && (1..=16).contains(&self.download_concurrency)
+    }
+
     fn options(&self, allow_private: bool) -> Result<(Options, Option<i32>), String> {
+        if !self.valid_downloads() {
+            return Err(
+                "Enter delays from 0 to 60,000 ms and 1 to 16 simultaneous downloads.".into(),
+            );
+        }
         let base = url::Url::parse(self.site.trim())
             .map_err(|_| "Enter the remote board's base URL.".to_owned())?;
         crate::fetch::check_url(&base, allow_private)?;
@@ -112,7 +131,9 @@ impl SearchForm {
                 base: base.as_str().trim_end_matches('/').to_owned(),
                 tags: self.query.trim().to_owned(),
                 credentials,
-                delay: REQUEST_DELAY,
+                delay: Duration::from_millis(self.api_delay_ms as u64),
+                download_delay: Duration::from_millis(self.download_delay_ms as u64),
+                download_concurrency: self.download_concurrency as u8,
                 limit: None,
                 notes,
                 pools,
@@ -139,6 +160,8 @@ async fn render(
             searches => searches.iter().map(|search| context! {
                 id => search.id, site => search.site, query => search.query,
                 uploader => search.uploader, interval => search.interval_minutes,
+                api_delay_ms => search.api_delay_ms, download_delay_ms => search.download_delay_ms,
+                download_concurrency => search.download_concurrency,
                 enabled => search.enabled, finished => search.finished,
                 imported => search.imported, duplicates => search.duplicates, failed => search.failed,
                 last_check => search.last_checked_at.map(date),
@@ -148,6 +171,8 @@ async fn render(
             can_choose_uploader => page.current.can(Permission::ManageUsers),
             form => context! {
                 site => form.site, kind => form.kind, query => form.query, mode => form.mode,
+                api_delay_ms => form.api_delay_ms, download_delay_ms => form.download_delay_ms,
+                download_concurrency => form.download_concurrency,
                 uploader => form.uploader,
                 interval => form.interval_minutes, backfill => form.backfill.is_some(),
                 login => form.login, notes => form.notes.is_some(), pools => form.pools.is_some(),
@@ -212,7 +237,11 @@ async fn create(
     };
     let after = if interval.is_some() && form.backfill.is_none() {
         // Establish the starting ID at setup, even for a search with no matches.
-        match tokio::time::timeout(Duration::from_secs(10), Remote::new(&options).latest_id()).await
+        match tokio::time::timeout(
+            Duration::from_secs(10) + options.delay,
+            Remote::new(&options).latest_id(),
+        )
+        .await
         {
             Ok(Ok(id)) => id,
             Ok(Err(error)) => return render(&page, &form, Some(error)).await,
@@ -238,9 +267,34 @@ async fn create(
             uploader_id,
             include_notes: options.notes,
             include_pools: options.pools,
+            api_delay_ms: form.api_delay_ms,
+            download_delay_ms: form.download_delay_ms,
+            download_concurrency: form.download_concurrency,
             interval_minutes: interval,
             cursor: remote::start_after(options.kind, &options.tags, after),
         },
+    )
+    .await?;
+    Ok(saved(jar))
+}
+
+async fn downloads(
+    page: Page,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Form(form): Form<SearchForm>,
+) -> Result<Response, AppError> {
+    page.current.require(Permission::ManageSettings)?;
+    page.current.require_session()?;
+    if !form.valid_downloads() {
+        return Ok(StatusCode::UNPROCESSABLE_ENTITY.into_response());
+    }
+    remote_searches::set_downloads(
+        page.state().db.primary(),
+        id,
+        form.api_delay_ms,
+        form.download_delay_ms,
+        form.download_concurrency,
     )
     .await?;
     Ok(saved(jar))
@@ -317,7 +371,9 @@ pub async fn poll(state: &AppState, job: PollRemoteImport) -> Result<(), String>
         },
         notes: search.include_notes,
         pools: search.include_pools,
-        delay: REQUEST_DELAY,
+        delay: Duration::from_millis(search.api_delay_ms as u64),
+        download_delay: Duration::from_millis(search.download_delay_ms as u64),
+        download_concurrency: search.download_concurrency as u8,
         limit: None,
         restart: false,
         retry_failed: false,
@@ -348,18 +404,24 @@ pub async fn poll(state: &AppState, job: PollRemoteImport) -> Result<(), String>
         }
         Ok((current, Scan::Posts(posts))) => {
             let remaining = &posts[posts.partition_point(|post| post.id <= last_id(cursor))..];
-            for post in remaining.iter().take(POSTS_PER_JOB) {
-                let outcome = import_one(state, &remote, &current, &options.base, post).await;
-                let mut delta = State::default();
-                tally(db, &options.base, &options.tags, &outcome, &mut delta).await?;
-                cursor = advance(cursor, post.id, false);
-                if !remote_searches::checkpoint(db, &job, saved, cursor, &delta)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(());
+            for batch in remaining[..remaining.len().min(POSTS_PER_JOB)]
+                .chunks(options.download_concurrency.into())
+            {
+                let files = download_batch(state, &remote, &options.base, batch).await;
+                for (post, file) in batch.iter().zip(files) {
+                    let outcome =
+                        import_one(state, &remote, &current, &options.base, post, file).await;
+                    let mut delta = State::default();
+                    tally(db, &options.base, &options.tags, &outcome, &mut delta).await?;
+                    cursor = advance(cursor, post.id, false);
+                    if !remote_searches::checkpoint(db, &job, saved, cursor, &delta)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Ok(());
+                    }
+                    saved = cursor;
                 }
-                saved = cursor;
             }
             if remaining.len() <= POSTS_PER_JOB {
                 cursor = advance(cursor, last_id(cursor), true);
@@ -447,7 +509,7 @@ mod tests {
         let reader = users::by_name(&pool, "reader").await.unwrap().unwrap();
         let app = TestApp::new(state.clone(), routes());
         let form = format!(
-            "site={site}&kind=danbooru&query=cat&mode=watch&interval_minutes=15&login=remote&api_key=secret"
+            "site={site}&kind=danbooru&query=cat&mode=watch&interval_minutes=15&api_delay_ms=0&download_delay_ms=5&download_concurrency=3&login=remote&api_key=secret"
         );
         let submit = |form: String| {
             let app = &app;
@@ -479,6 +541,50 @@ mod tests {
             Some(PATH)
         );
 
+        let search = &remote_searches::list(&pool).await.unwrap()[0];
+        assert_eq!(
+            (
+                search.api_delay_ms,
+                search.download_delay_ms,
+                search.download_concurrency
+            ),
+            (0, 5, 3)
+        );
+        let edit = format!("{PATH}/{}/downloads", search.id);
+        for invalid in [
+            "download_concurrency=0",
+            "download_concurrency=17",
+            "download_delay_ms=-1",
+            "api_delay_ms=60001",
+        ] {
+            assert_eq!(
+                app.post_form(&edit, Some(&admin), &[], invalid)
+                    .await
+                    .status,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        assert_eq!(
+            app.post_form(
+                &edit,
+                Some(&admin),
+                &[],
+                "api_delay_ms=1&download_delay_ms=0&download_concurrency=4"
+            )
+            .await
+            .location
+            .as_deref(),
+            Some(PATH)
+        );
+        let updated = &remote_searches::list(&pool).await.unwrap()[0];
+        assert_eq!(
+            (
+                updated.api_delay_ms,
+                updated.download_delay_ms,
+                updated.download_concurrency
+            ),
+            (1, 0, 4)
+        );
         let work = || async {
             let job = jobs::claim(
                 &pool,

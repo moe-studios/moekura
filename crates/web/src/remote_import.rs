@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use moekura_core::notes::NoteBox;
 use moekura_core::pools::{Category, PoolName};
 use moekura_core::remote::{self, Credentials, Cursor, Kind, RemotePost};
@@ -14,7 +15,7 @@ use moekura_db::{media, notes, pools};
 use crate::AppState;
 use crate::auth::CurrentUser;
 use crate::fetch::Fetcher;
-use crate::upload::{TempWriter, UploadError, UploadFields, ingest};
+use crate::upload::{TempUpload, TempWriter, UploadError, UploadFields, ingest};
 
 /// What to import, and how.
 #[derive(Debug, Clone)]
@@ -24,8 +25,10 @@ pub struct Options {
     pub base: String,
     pub tags: String,
     pub credentials: Credentials,
-    /// Pause between requests to the site.
+    /// Pause before API requests.
     pub delay: Duration,
+    pub download_delay: Duration,
+    pub download_concurrency: u8,
     /// Stop after importing this many posts.
     pub limit: Option<u32>,
     pub notes: bool,
@@ -78,6 +81,7 @@ pub(crate) struct Remote<'a> {
     options: &'a Options,
     client: reqwest::Client,
     fetcher: Fetcher,
+    download_gate: tokio::sync::Mutex<()>,
 }
 
 impl<'a> Remote<'a> {
@@ -92,6 +96,7 @@ impl<'a> Remote<'a> {
                         || !first.query_pairs().any(|(key, _)| key == "api_key")
                 }),
             ),
+            download_gate: tokio::sync::Mutex::new(()),
             fetcher: Fetcher::new(Duration::from_secs(300), options.allow_private),
         }
     }
@@ -277,23 +282,27 @@ pub async fn run(
             Scan::Posts(posts) => posts,
         };
         let mut latest = last_id(cursor);
-        let mut page_done = true;
-        for (index, post) in posts
-            .iter()
-            .enumerate()
-            .filter(|(_, post)| post.id > last_id(cursor))
-        {
-            let outcome = import_one(state, &remote, &current, &site, post).await;
-            if tally(db, &site, &options.tags, &outcome, &mut progress).await? {
-                imported_now += 1;
-            }
-            latest = post.id;
-            report(&outcome);
-            if options.limit.is_some_and(|limit| imported_now >= limit) {
-                page_done = index + 1 == posts.len();
+        let mut remaining = &posts[posts.partition_point(|post| post.id <= latest)..];
+        while !remaining.is_empty() {
+            let size = batch_size(options, imported_now).min(remaining.len());
+            if size == 0 {
                 break;
             }
+            let (batch, rest) = remaining.split_at(size);
+            for (post, file) in batch
+                .iter()
+                .zip(download_batch(state, &remote, &site, batch).await)
+            {
+                let outcome = import_one(state, &remote, &current, &site, post, file).await;
+                if tally(db, &site, &options.tags, &outcome, &mut progress).await? {
+                    imported_now += 1;
+                }
+                latest = post.id;
+                report(&outcome);
+            }
+            remaining = rest;
         }
+        let page_done = remaining.is_empty();
         progress.finished = posts.is_empty();
         let stop = options.limit.is_some_and(|limit| imported_now >= limit);
         if !progress.finished {
@@ -330,37 +339,58 @@ async fn retry_failed(
         ..State::default()
     };
     let mut imported_now = 0;
-    for failure in failures {
-        if options.limit.is_some_and(|limit| imported_now >= limit) {
+    let mut failures = failures.as_slice();
+    while !failures.is_empty() {
+        let size = batch_size(options, imported_now).min(failures.len());
+        if size == 0 {
             progress.finished = false;
             break;
         }
-        let id = failure.remote_id;
-        // The same search a page uses, so credentials go along too.
-        let url = remote::page_url(
-            options.kind,
-            site,
-            &format!("id:{id}"),
-            Cursor::Start,
-            &options.credentials,
-        );
-        let found = match remote.get(&url).await {
-            Ok(body) => remote::parse_page(options.kind, site, &body)
-                .map(|posts| posts.into_iter().find(|post| post.id == id)),
-            Err(e) => Err(e),
-        };
-        let outcome = match found {
-            Ok(Some(post)) => import_one(state, &remote, &current, site, &post).await,
-            Ok(None) => Outcome::Failed {
-                remote: id,
-                reason: "the site no longer has it".into(),
-            },
-            Err(reason) => Outcome::Failed { remote: id, reason },
-        };
-        if tally(db, site, &failure.query, &outcome, &mut progress).await? {
-            imported_now += 1;
+        let (batch, rest) = failures.split_at(size);
+        // Look up IDs serially so retries respect the same API delay.
+        let mut found = Vec::with_capacity(size);
+        for failure in batch {
+            let id = failure.remote_id;
+            let url = remote::page_url(
+                options.kind,
+                site,
+                &format!("id:{id}"),
+                Cursor::Start,
+                &options.credentials,
+            );
+            found.push(
+                remote
+                    .get(&url)
+                    .await
+                    .and_then(|body| remote::parse_page(options.kind, site, &body))
+                    .and_then(|posts| {
+                        posts
+                            .into_iter()
+                            .find(|post| post.id == id)
+                            .ok_or_else(|| "the site no longer has it".to_owned())
+                    }),
+            );
         }
-        report(&outcome);
+        let downloads = join_all(found.into_iter().map(async |result| {
+            let post = result?;
+            let file = download(state, &remote, site, &post).await;
+            Ok((post, file))
+        }))
+        .await;
+        for (failure, result) in batch.iter().zip(downloads) {
+            let outcome = match result {
+                Ok((post, file)) => import_one(state, &remote, &current, site, &post, file).await,
+                Err(reason) => Outcome::Failed {
+                    remote: failure.remote_id,
+                    reason,
+                },
+            };
+            if tally(db, site, &failure.query, &outcome, &mut progress).await? {
+                imported_now += 1;
+            }
+            report(&outcome);
+        }
+        failures = rest;
     }
     Ok(progress)
 }
@@ -393,23 +423,44 @@ pub(crate) async fn tally(
     Ok(false)
 }
 
-pub(crate) async fn import_one(
+// Never fetch beyond --limit, even if every file in the batch is new.
+fn batch_size(options: &Options, imported: u32) -> usize {
+    let left = options.limit.unwrap_or(u32::MAX).saturating_sub(imported);
+    usize::from(options.download_concurrency.clamp(1, 16)).min(left as usize)
+}
+
+pub(crate) enum Download {
+    File(TempUpload),
+    Existing(i64),
+    Skipped(Outcome),
+}
+
+// Only downloads overlap. Keep database writes, links and checkpoints in ID order.
+pub(crate) async fn download_batch(
     state: &AppState,
     remote: &Remote<'_>,
-    current: &CurrentUser,
+    site: &str,
+    posts: &[RemotePost],
+) -> Vec<Download> {
+    join_all(posts.iter().map(|post| download(state, remote, site, post))).await
+}
+
+async fn download(
+    state: &AppState,
+    remote: &Remote<'_>,
     site: &str,
     post: &RemotePost,
-) -> Outcome {
+) -> Download {
     let id = post.id;
     let db = state.db.primary();
-    let failed = |reason: String| Outcome::Failed { remote: id, reason };
+    let failed = |reason: String| Download::Skipped(Outcome::Failed { remote: id, reason });
     // Already here: from an earlier run, or uploaded some other way.
     match remote_imports::local_post(db, site, id).await {
         Ok(Some(local)) => {
-            return Outcome::Duplicate {
+            return Download::Skipped(Outcome::Duplicate {
                 remote: id,
                 post: local,
-            };
+            });
         }
         Ok(None) => {}
         Err(e) => return failed(e.to_string()),
@@ -422,31 +473,54 @@ pub(crate) async fn import_one(
     if let Some(md5) = md5 {
         match media::post_with_md5(db, &md5).await {
             Ok(Some(local)) => {
-                record(state, current, site, post, local).await;
-                return Outcome::Duplicate {
-                    remote: id,
-                    post: local,
-                };
+                return Download::Existing(local);
             }
             Ok(None) => {}
             Err(e) => return failed(e.to_string()),
         }
     }
     let Some(file_url) = &post.file_url else {
-        return Outcome::NoFile { remote: id };
+        return Download::Skipped(Outcome::NoFile { remote: id });
     };
     let Ok(url) = url::Url::parse(file_url) else {
         return failed(format!("bad file URL {file_url}"));
     };
-    tokio::time::sleep(remote.options.delay).await;
     let writer = match TempWriter::create(&state.work_dir).await {
         Ok(writer) => writer,
         Err(e) => return failed(e.to_string()),
     };
     let limit = crate::upload::max_link_bytes(state);
-    let file = match remote.fetcher.fetch(&url, writer, limit).await {
-        Ok(file) => file,
-        Err(e) => return failed(e.to_string()),
+    // Space starts across the whole batch, releasing the gate before transfer.
+    if !remote.options.download_delay.is_zero() {
+        let _guard = remote.download_gate.lock().await;
+        tokio::time::sleep(remote.options.download_delay).await;
+    }
+    match remote.fetcher.fetch(&url, writer, limit).await {
+        Ok(file) => Download::File(file),
+        Err(e) => failed(e.to_string()),
+    }
+}
+
+pub(crate) async fn import_one(
+    state: &AppState,
+    remote: &Remote<'_>,
+    current: &CurrentUser,
+    site: &str,
+    post: &RemotePost,
+    file: Download,
+) -> Outcome {
+    let id = post.id;
+    let failed = |reason: String| Outcome::Failed { remote: id, reason };
+    let file = match file {
+        Download::Skipped(outcome) => return outcome,
+        Download::Existing(local) => {
+            record(state, current, site, post, local).await;
+            return Outcome::Duplicate {
+                remote: id,
+                post: local,
+            };
+        }
+        Download::File(file) => file,
     };
     let tags = match crate::import::usable_tags(state, &post.tags).await {
         Ok((tags, _invalid)) => tags,
@@ -637,6 +711,8 @@ mod tests {
             tags: "project_moon".into(),
             credentials: Credentials::default(),
             delay: Duration::from_secs(1),
+            download_delay: Duration::from_secs(1),
+            download_concurrency: 1,
             limit: None,
             notes: false,
             pools: false,
@@ -719,6 +795,8 @@ mod tests {
                 "last_noted_at": if id == 3 { json!("2026-01-01T00:00:00Z") } else { json!(null) },
             })
         };
+        // The resumed import must start both transfers before either completes.
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let app = Router::new()
             .route(
                 "/posts.json",
@@ -742,9 +820,15 @@ mod tests {
             )
             .route(
                 "/files/{name}",
-                get(|axum::extract::Path(name): axum::extract::Path<String>| async move {
-                    let width = 20 + name.trim_end_matches(".png").parse::<u32>().unwrap() * 4;
-                    fixture::png(width, 20)
+                get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let barrier = barrier.clone();
+                    async move {
+                        if name != "1.png" {
+                            tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await.unwrap();
+                        }
+                        let width = 20 + name.trim_end_matches(".png").parse::<u32>().unwrap() * 4;
+                        fixture::png(width, 20)
+                    }
                 }),
             )
             .route(
@@ -778,6 +862,8 @@ mod tests {
             tags: "cat".into(),
             credentials: Credentials::default(),
             delay: Duration::ZERO,
+            download_delay: Duration::ZERO,
+            download_concurrency: 2,
             limit: Some(1),
             notes: true,
             pools: true,
@@ -944,6 +1030,8 @@ mod tests {
             tags: "cat".into(),
             credentials: Credentials::default(),
             delay: Duration::ZERO,
+            download_delay: Duration::ZERO,
+            download_concurrency: 2,
             limit: None,
             notes: false,
             pools: false,
@@ -1038,6 +1126,8 @@ mod tests {
             tags: String::new(),
             credentials: Credentials::default(),
             delay: Duration::ZERO,
+            download_delay: Duration::ZERO,
+            download_concurrency: 2,
             limit: None,
             notes: false,
             pools: false,

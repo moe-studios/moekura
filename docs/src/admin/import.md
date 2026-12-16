@@ -126,8 +126,20 @@ filter keeps its own bounds.
 - `--notes` and `--pools` also bring notes and pools from Danbooru-style
   sites. Pools are matched by name.
 
-It waits a second between requests (`--delay-ms`); please don't set it
-much lower on other people's sites. Some sites want an account for their API
+By default, imports wait one second before each API request and file
+download and fetch one file at a time. In **Download settings**, adjust
+both delays and the number of simultaneous downloads (1–16). Changes to a
+saved search apply to its next background job.
+
+On the CLI, `--delay-ms` sets the API delay and the default file delay.
+Use `--download-delay-ms` to override just the file delay. For example,
+`--delay-ms 1000 --download-delay-ms 0 --download-concurrency 4` lets up
+to four files start together while keeping the one-second API delay.
+A positive file delay spaces out starts even within a batch. Files are
+imported in order once the batch finishes. Respect the remote site's
+rate limits and allow temporary disk space for all files in a batch.
+
+Some sites want an account for their API
 or to show some files. Enter the remote login and API key in the web form or
 use `--login` and `--api-key`. For Gelbooru, use your user ID as the login.
 Posts whose file the site hides are skipped.

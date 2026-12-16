@@ -30,9 +30,15 @@ pub struct ImportRemoteArgs {
     /// Your API key on the site
     #[arg(long, default_value = "")]
     api_key: String,
-    /// Milliseconds to wait between requests to the site
+    /// Milliseconds to wait before API requests and, by default, file downloads
     #[arg(long, default_value_t = 1000)]
     delay_ms: u64,
+    /// Milliseconds to wait before each file download (defaults to --delay-ms)
+    #[arg(long)]
+    download_delay_ms: Option<u64>,
+    /// Maximum simultaneous file downloads (1-16)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    download_concurrency: u8,
     /// Stop after importing this many posts (run again to carry on)
     #[arg(long)]
     limit: Option<u32>,
@@ -80,6 +86,8 @@ pub async fn run(config: Config, db: &Db, args: ImportRemoteArgs) -> anyhow::Res
             api_key: args.api_key.clone(),
         },
         delay: Duration::from_millis(args.delay_ms),
+        download_delay: Duration::from_millis(args.download_delay_ms.unwrap_or(args.delay_ms)),
+        download_concurrency: args.download_concurrency,
         limit: args.limit,
         notes: args.notes,
         pools: args.pools,

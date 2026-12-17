@@ -23,6 +23,9 @@ env:
 jobs:
   upgrade:
     runs-on: ubuntu-latest
+    env:
+      E2E_TAGGING_MEMBER_NAME: e2e_upgrade_tagger
+      E2E_TAGGING_MEMBER_PASSWORD: e2e tagging member password
     steps:
       - uses: actions/checkout@v7
         with:
@@ -89,6 +92,11 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: e2e/package-lock.json
+      - name: Provision the tag-script test member
+        run: |
+          # This test exercises tagging, not registration.
+          printf '%s\n' "$E2E_TAGGING_MEMBER_PASSWORD" | \
+            $COMPOSE exec -T app moekura admin create-user "$E2E_TAGGING_MEMBER_NAME" --role member
       - name: End-to-end tests on the upgraded site
         working-directory: e2e
         run: |
@@ -108,6 +116,8 @@ jobs:
         run: |
           $COMPOSE up -d --wait db
           $COMPOSE exec -T db pg_restore -U moekura --dbname=moekura < "$RUNNER_TEMP/backup/moekura.dump"
+          # Don't carry Playwright's login attempts into the restore checks.
+          $COMPOSE exec -T db psql -U moekura -d moekura -v ON_ERROR_STOP=1 -c 'TRUNCATE TABLE rate_limits;'
           $COMPOSE run --rm --no-deps -T --entrypoint tar app \
             -C /var/lib/moekura/data -xf - < "$RUNNER_TEMP/backup/files.tar"
           $COMPOSE up -d --no-build --wait

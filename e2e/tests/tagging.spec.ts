@@ -1,19 +1,28 @@
 import { expect, test } from "@playwright/test";
-import { png, uploadPost } from "./helpers.ts";
+import { logIn, png, uploadPost } from "./helpers.ts";
 
 test.describe.configure({ mode: "serial" });
 
 const run = Date.now().toString(36);
-const member = { name: `e2e_t_${run}`, password: "correct horse battery" };
+const memberName = process.env.E2E_TAGGING_MEMBER_NAME;
+const memberPassword = process.env.E2E_TAGGING_MEMBER_PASSWORD;
+const seededMember = memberName && memberPassword
+  ? { name: memberName, password: memberPassword }
+  : undefined;
+const member = seededMember ?? { name: `e2e_t_${run}`, password: "correct horse battery" };
 const tag = `script_${run}`;
 
 test("tag posts with a tag script", async ({ page }) => {
-  await page.goto("/register");
-  await page.getByLabel("Name").fill(member.name);
-  await page.getByLabel("Password", { exact: true }).fill(member.password);
-  await page.getByLabel("Repeat password").fill(member.password);
-  await page.getByRole("button", { name: "Register" }).click();
-  await expect(page.getByText("Your account is ready")).toBeVisible();
+  if (seededMember) {
+    await logIn(page, member.name, member.password);
+  } else {
+    await page.goto("/register");
+    await page.getByLabel("Name").fill(member.name);
+    await page.getByLabel("Password", { exact: true }).fill(member.password);
+    await page.getByLabel("Repeat password").fill(member.password);
+    await page.getByRole("button", { name: "Register" }).click();
+    await expect(page.getByText("Your account is ready")).toBeVisible();
+  }
   for (let i = 0; i < 2; i++) {
     await uploadPost(page, { name: "p.png", buffer: png(24, 24) }, tag);
   }
@@ -46,10 +55,7 @@ test("tag posts with a tag script", async ({ page }) => {
 });
 
 test("request a bulk update and discuss it", async ({ page }) => {
-  await page.goto("/login");
-  await page.getByLabel("Name").fill(member.name);
-  await page.getByLabel("Password").fill(member.password);
-  await page.getByRole("button", { name: "Log in", exact: true }).click();
+  await logIn(page, member.name, member.password);
   await page.goto("/tags/requests/new");
   await page.getByLabel("Title").fill(`Tidy ${run}`);
   await page.getByLabel("Script").fill(`imply ${tag} -> tagged_${run}\nalias oops`);

@@ -116,6 +116,8 @@ jobs:
         run: |
           $COMPOSE up -d --wait db
           $COMPOSE exec -T db pg_restore -U moekura --dbname=moekura < "$RUNNER_TEMP/backup/moekura.dump"
+          # Don't carry Playwright's login attempts into the restore checks.
+          $COMPOSE exec -T db psql -U moekura -d moekura -v ON_ERROR_STOP=1 -c 'TRUNCATE TABLE rate_limits;'
           $COMPOSE run --rm --no-deps -T --entrypoint tar app \
             -C /var/lib/moekura/data -xf - < "$RUNNER_TEMP/backup/files.tar"
           $COMPOSE up -d --no-build --wait

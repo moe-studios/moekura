@@ -61,7 +61,7 @@ quick-xml = "0.42.0"
 # building needs no download and other builds don't carry it.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing"] }
 # Two-factor enrolment QR codes, as inline SVG.
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 mime_guess = "2.0.5"
 # S3 support without aws-lc-rs: signing via ring, TLS via reqwest + rustls/ring.
 object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }

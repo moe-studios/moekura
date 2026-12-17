@@ -46,7 +46,7 @@ md-5 = "0.11.0"
 # Prometheus /metrics: the `metrics` facade (no-ops until a recorder is
 # installed) and its Prometheus text exporter, without its HTTP server.
 metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 # OTLP trace export over HTTP/protobuf, sent with our own reqwest client.
 opentelemetry = { version = "0.33.0", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace", "rt-tokio"] }
